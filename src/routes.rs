@@ -3,14 +3,16 @@
 use crate::document::{JsonApiResponse, MEDIA_TYPE};
 use crate::encoder;
 use crate::error::JsonApiError;
+use crate::negotiation;
+use crate::query::IncludeTree;
 use crate::query::QueryParameters;
 use crate::relationship::BoxFuture;
-use crate::schema::{Action, Context, Naming, Resource, Schema, parse_key, schema};
-use laravel::db::Builder;
+use crate::schema::{Action, Context, Naming, Resource, Schema, base_query, parse_key, schema};
+use laravel::axum::extract::Request as HttpRequest;
 use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
 use laravel::model::{CreateBuilder, Fill, UpdateBuilder};
 use laravel::routing::{Params, Router};
-use laravel::validation::ValidatesRequest;
+use laravel::validation::{InvalidInput, ValidatesRequest};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::{fmt, future::Future, marker::PhantomData, sync::Arc};
@@ -67,12 +69,19 @@ impl Server {
         }
     }
 
-    fn url(&self, request: &Request) -> String {
-        format!("{}{}", request.origin(), self.path)
+    /// The server's URL as the request reached it: the origin and the request path without the
+    /// `segments` that the route adds after the server's base (1 for `/posts`, 2 for
+    /// `/posts/1`, …). Derived from the request, so a prefix of an outer route group stays.
+    fn url(request: &Request, segments: usize) -> String {
+        let mut path = request.path().trim_end_matches('/');
+        for _ in 0..segments {
+            path = path.rfind('/').map_or("", |slash| &path[..slash]);
+        }
+        format!("{}{path}", request.origin())
     }
 
-    fn base_url(&self, request: &Request) -> Option<String> {
-        self.links.then(|| self.url(request))
+    fn base_url(&self, request: &Request, segments: usize) -> Option<String> {
+        self.links.then(|| Self::url(request, segments))
     }
 }
 
@@ -135,30 +144,92 @@ impl Resources<'_> {
 fn with_server1<F, Fut>(
     server: Arc<Server>,
     handler: F,
-) -> impl Fn(Request) -> BoxFuture<'static, Response> + Clone
+) -> impl Fn(HttpRequest) -> BoxFuture<'static, Response> + Clone
 where
     F: Fn(Arc<Server>, Request) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Result<JsonApiResponse, JsonApiError>> + Send + 'static,
 {
-    move |request| {
-        let future = handler(Arc::clone(&server), request);
-        Box::pin(async move { respond(future.await) })
+    move |request: HttpRequest| {
+        let (server, handler) = (Arc::clone(&server), handler.clone());
+        Box::pin(async move {
+            match read_request(request).await {
+                Ok(request) => respond(handler(server, request).await),
+                Err(error) => error.into_response(),
+            }
+        })
     }
 }
 
 /// Like [`with_server1`], for a handler that also reads route parameters.
-fn with_server<A, B, F, Fut>(
+fn with_server<A, F, Fut>(
     server: Arc<Server>,
     handler: F,
-) -> impl Fn(A, B) -> BoxFuture<'static, Response> + Clone
+) -> impl Fn(A, HttpRequest) -> BoxFuture<'static, Response> + Clone
 where
-    F: Fn(Arc<Server>, A, B) -> Fut + Clone + Send + Sync + 'static,
+    A: Send + 'static,
+    F: Fn(Arc<Server>, A, Request) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Result<JsonApiResponse, JsonApiError>> + Send + 'static,
 {
-    move |a, b| {
-        let future = handler(Arc::clone(&server), a, b);
-        Box::pin(async move { respond(future.await) })
+    move |parameters, request: HttpRequest| {
+        let (server, handler) = (Arc::clone(&server), handler.clone());
+        Box::pin(async move {
+            match read_request(request).await {
+                Ok(request) => respond(handler(server, parameters, request).await),
+                Err(error) => error.into_response(),
+            }
+        })
     }
+}
+
+/// The framework's request, negotiated and with its body read by this crate rather than by
+/// the framework's `Request` extractor, so a body that isn't JSON or is too large answers a
+/// JSON:API error whatever the `Accept` header, as the PHP fork's `JsonDecoder` does.
+async fn read_request(request: HttpRequest) -> Result<Request, JsonApiError> {
+    let mut request = Request::from_http(request);
+    negotiate(&request)?;
+    request.load_input().await?;
+    Ok(request)
+}
+
+/// Content negotiation for every route, as JSON:API 1.0 requires: `415 Unsupported Media Type`
+/// when `Content-Type` names the JSON:API media type with media type parameters, and
+/// `406 Not Acceptable` when `Accept` lists the JSON:API media type only with media type
+/// parameters (a `q` weight is not one). No `Accept`, `*/*` or the plain media type pass.
+fn negotiate(request: &Request) -> Result<(), JsonApiError> {
+    if let Some(value) = request.header(header::CONTENT_TYPE)
+        && let (media_type, true) = negotiation::content_type(value)
+        && negotiation::is_json_api(media_type)
+    {
+        return Err(unsupported_media_type(format!(
+            "The {MEDIA_TYPE} content type must not carry media type parameters."
+        )));
+    }
+    let ranges = negotiation::accept_ranges(request.headers());
+    let mut instances = ranges
+        .iter()
+        .filter(|range| negotiation::is_json_api(range.media_type))
+        .peekable();
+    if instances.peek().is_none() || instances.any(|range| !range.has_parameters) {
+        return Ok(());
+    }
+    Err(JsonApiError::from_errors(
+        StatusCode::NOT_ACCEPTABLE,
+        [crate::ErrorObject::new(
+            StatusCode::NOT_ACCEPTABLE,
+            format!("The Accept header must allow the {MEDIA_TYPE} media type without parameters."),
+        )
+        .header("Accept")],
+    ))
+}
+
+fn unsupported_media_type(detail: String) -> JsonApiError {
+    JsonApiError::from_errors(
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        [
+            crate::ErrorObject::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, detail)
+                .header("Content-Type"),
+        ],
+    )
 }
 
 fn respond(result: Result<JsonApiResponse, JsonApiError>) -> Response {
@@ -300,12 +371,6 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     }
 }
 
-/// The query that every lookup of `M` starts from: what `M::query()` returns, which `#[model]`
-/// generates as an inherent function, so generic code reaches it through the same helper.
-fn base_query<M: Resource>() -> Builder<M> {
-    laravel::model::__query::<M>()
-}
-
 async fn authorize(
     allowed: impl Future<Output = laravel::Result<bool>>,
 ) -> Result<(), JsonApiError> {
@@ -318,6 +383,26 @@ async fn authorize(
 
 fn parameters(request: &Request) -> Result<QueryParameters, JsonApiError> {
     QueryParameters::from_query(request.uri().query().unwrap_or_default())
+}
+
+/// The parameters of a route that answers one resource, its related resources or a
+/// relationship: these routes neither sort nor paginate, so `sort` and `page` are a `400`, as
+/// the PHP fork's single-resource query does.
+fn single_parameters(request: &Request) -> Result<QueryParameters, JsonApiError> {
+    let parameters = parameters(request)?;
+    if !parameters.sort.is_empty() {
+        return Err(JsonApiError::bad_parameter(
+            "sort",
+            "This route does not support sorting.",
+        ));
+    }
+    if !parameters.page.is_empty() {
+        return Err(JsonApiError::bad_parameter(
+            "page",
+            "This route is not paginated.",
+        ));
+    }
+    Ok(parameters)
 }
 
 async fn find<M: Resource>(id: &str, request: &Request) -> Result<M, JsonApiError> {
@@ -343,7 +428,7 @@ async fn index<M: Resource>(
     request: &Request,
 ) -> Result<JsonApiResponse, JsonApiError> {
     let parameters = parameters(request)?;
-    let (context, tree) = Context::for_request::<M>(&parameters, server.base_url(request))?;
+    let (context, tree) = Context::for_request::<M>(&parameters, server.base_url(request, 1))?;
     authorize(M::authorize(Action::Index, request)).await?;
     let schema = schema::<M>();
 
@@ -459,8 +544,8 @@ async fn show<M: Resource>(
     id: &str,
     request: &Request,
 ) -> Result<JsonApiResponse, JsonApiError> {
-    let parameters = parameters(request)?;
-    let (context, tree) = Context::for_request::<M>(&parameters, server.base_url(request))?;
+    let parameters = single_parameters(request)?;
+    let (context, tree) = Context::for_request::<M>(&parameters, server.base_url(request, 2))?;
     let model = find::<M>(id, request).await?;
     authorize(M::authorize(Action::Show(&model), request)).await?;
     let (data, included) = encoder::compound(vec![model], &tree, &context).await?;
@@ -478,10 +563,10 @@ async fn show_related<M: Resource>(
     let relationship = schema
         .relationship_named(name)
         .ok_or_else(JsonApiError::not_found)?;
-    let parameters = parameters(request)?;
+    let parameters = single_parameters(request)?;
     let (context, tree) = relationship
         .inner
-        .related_context(&parameters, server.base_url(request))?;
+        .related_context(&parameters, server.base_url(request, 3))?;
     let mut model = find::<M>(id, request).await?;
     authorize(M::authorize(Action::ShowRelated(&model, name), request)).await?;
     relationship
@@ -509,6 +594,15 @@ async fn show_relationship<M: Resource>(
     let relationship = schema
         .relationship_named(name)
         .ok_or_else(JsonApiError::not_found)?;
+    let parameters = single_parameters(request)?;
+    if !parameters.include.is_empty() {
+        return Err(JsonApiError::bad_parameter(
+            "include",
+            "Relationship routes do not support include.",
+        ));
+    }
+    // Only for its validation of `fields`: this route answers resource identifiers.
+    relationship.inner.related_context(&parameters, None)?;
     let mut model = find::<M>(id, request).await?;
     authorize(M::authorize(
         Action::ShowRelationship(&model, name),
@@ -524,7 +618,7 @@ async fn show_relationship<M: Resource>(
         "data".to_owned(),
         relationship.inner.linkage(&model).unwrap_or(Value::Null),
     );
-    if let Some(base) = server.base_url(request) {
+    if let Some(base) = server.base_url(request, 4) {
         let url = format!("{base}/{}/{id}", M::TYPE);
         document.insert(
             "links".to_owned(),
@@ -536,26 +630,23 @@ async fn show_relationship<M: Resource>(
 
 /// Reject a write whose body isn't a JSON:API document.
 fn require_media_type(request: &Request) -> Result<(), JsonApiError> {
-    let content_type = request.header(header::CONTENT_TYPE).unwrap_or_default();
-    let media_type = content_type.split(';').next().unwrap_or_default().trim();
-    if media_type.eq_ignore_ascii_case(MEDIA_TYPE) {
+    // Media type parameters are rejected for every request by `negotiate`, before the handler.
+    let value = request.header(header::CONTENT_TYPE).unwrap_or_default();
+    if negotiation::is_json_api(negotiation::content_type(value).0) {
         return Ok(());
     }
-    Err(JsonApiError::from_errors(
-        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-        [crate::ErrorObject::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            format!(
-                "The request body must be a JSON:API document with the {MEDIA_TYPE} content type."
-            ),
-        )
-        .header("Content-Type")],
-    ))
+    Err(unsupported_media_type(format!(
+        "The request body must be a JSON:API document with the {MEDIA_TYPE} content type."
+    )))
 }
 
 /// Check the request document's `data` member: a resource object of type `M`, whose id is
-/// `id` for an update and absent for a create.
-fn check_document<M: Resource>(request: &Request, id: Option<&str>) -> Result<(), JsonApiError> {
+/// `id` for an update and absent for a create, and whose relationship members hold identifiers
+/// of the related type that name existing resources.
+async fn check_document<M: Resource>(
+    request: &Request,
+    id: Option<&str>,
+) -> Result<(), JsonApiError> {
     let document: Value = request
         .json()
         .map_err(|_| JsonApiError::bad_document("/", "The request body must be a JSON object."))?;
@@ -594,49 +685,170 @@ fn check_document<M: Resource>(request: &Request, id: Option<&str>) -> Result<()
         }
     };
     match (id, given) {
-        (None, Some(_)) => Err(JsonApiError::from_errors(
-            StatusCode::FORBIDDEN,
-            [crate::ErrorObject::new(
+        (None, Some(_)) => {
+            return Err(JsonApiError::from_errors(
                 StatusCode::FORBIDDEN,
-                "Client-generated ids are not supported.",
-            )
-            .pointer("/data/id")],
-        )),
-        (Some(_), None) => Err(JsonApiError::bad_document(
-            "/data/id",
-            "The id member is required.",
-        )),
-        (Some(expected), Some(given)) if expected != given => Err(JsonApiError::conflict(
-            "/data/id",
-            format!("The id {given} does not match the resource id {expected}."),
-        )),
-        _ => Ok(()),
+                [crate::ErrorObject::new(
+                    StatusCode::FORBIDDEN,
+                    "Client-generated ids are not supported.",
+                )
+                .pointer("/data/id")],
+            ));
+        }
+        (Some(_), None) => {
+            return Err(JsonApiError::bad_document(
+                "/data/id",
+                "The id member is required.",
+            ));
+        }
+        (Some(expected), Some(given)) if expected != given => {
+            return Err(JsonApiError::conflict(
+                "/data/id",
+                format!("The id {given} does not match the resource id {expected}."),
+            ));
+        }
+        _ => {}
     }
+    for member in ["attributes", "relationships"] {
+        if data.get(member).is_some_and(|value| !value.is_object()) {
+            return Err(JsonApiError::bad_document(
+                format!("/data/{member}"),
+                format!("The {member} member must be an object."),
+            ));
+        }
+    }
+    if let Some(Value::Object(relationships)) = data.get("relationships") {
+        check_relationships::<M>(relationships).await?;
+    }
+    Ok(())
 }
 
-/// Replace the request's `data` input with the document's attributes and relationship ids, as
-/// fields named the way validation and filling expect them.
+/// Check each relationship member: the schema declares it (exact name, as the PHP fork's
+/// `RelationshipsValidator` does), and its `data` holds resource identifiers (one or null for a
+/// to-one relationship, a list for a to-many one) of the related type, which name existing
+/// resources.
+async fn check_relationships<M: Resource>(
+    relationships: &Map<String, Value>,
+) -> Result<(), JsonApiError> {
+    let schema = schema::<M>();
+    for (name, member) in relationships {
+        let Some(relationship) = schema.relationship_named(name) else {
+            // The member that holds it, as the fork's `memberFieldNotSupported`.
+            return Err(JsonApiError::bad_document(
+                "/data/relationships",
+                format!("The {name} relationship is not recognised."),
+            ));
+        };
+        let pointer = format!("/data/relationships/{name}/data");
+        let data = member.get("data").ok_or_else(|| {
+            JsonApiError::bad_document(
+                format!("/data/relationships/{name}"),
+                "A relationship member must have a data member.",
+            )
+        })?;
+        let identifiers: Vec<(String, &Value)> = match (relationship.inner.is_many(), data) {
+            (true, Value::Array(items)) => items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (format!("{pointer}/{index}"), item))
+                .collect(),
+            (false, Value::Null) => vec![],
+            (false, Value::Object(_)) => vec![(pointer.clone(), data)],
+            (true, _) => {
+                return Err(JsonApiError::bad_document(
+                    pointer,
+                    "A to-many relationship expects a list of resource identifiers.",
+                ));
+            }
+            (false, _) => {
+                return Err(JsonApiError::bad_document(
+                    pointer,
+                    "A to-one relationship expects a resource identifier or null.",
+                ));
+            }
+        };
+        let related_type = relationship.inner.related_type();
+        let mut ids = Vec::with_capacity(identifiers.len());
+        for (at, identifier) in &identifiers {
+            let (Some(kind), Some(id)) = (
+                identifier.get("type").and_then(Value::as_str),
+                identifier.get("id").and_then(Value::as_str),
+            ) else {
+                return Err(JsonApiError::bad_document(
+                    at.clone(),
+                    "A resource identifier must have string type and id members.",
+                ));
+            };
+            if kind != related_type {
+                return Err(JsonApiError::from_errors(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    [crate::ErrorObject::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("The {name} relationship accepts {related_type} resources."),
+                    )
+                    .pointer(format!("{at}/type"))],
+                ));
+            }
+            ids.push(id.to_owned());
+        }
+        let missing = relationship.inner.missing(ids.clone()).await?;
+        if let Some(position) = ids.iter().position(|id| missing.contains(id)) {
+            return Err(JsonApiError::from_errors(
+                StatusCode::NOT_FOUND,
+                [crate::ErrorObject::new(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "The related resource {related_type} {} does not exist.",
+                        ids[position]
+                    ),
+                )
+                .pointer(identifiers[position].0.clone())],
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Replace the request's input with the document's attributes and relationship ids alone, as
+/// fields named the way validation and filling expect them. Every other member of the body is
+/// dropped, and an attribute named `id`, `type` or like a relationship is not a valid member,
+/// since attributes and relationships share one namespace.
 fn flatten_input<M: Resource>(request: &mut Request) {
     request.transform_input(|input| {
         let Some(Value::Object(data)) = input.remove("data") else {
             return;
         };
+        input.clear();
         let schema = schema::<M>();
+        let relationship_inputs: Vec<String> = schema
+            .relationships
+            .iter()
+            .map(|relationship| schema.naming.input(&relationship.name))
+            .collect();
         if let Some(Value::Object(attributes)) = data.get("attributes") {
             for (name, value) in attributes {
-                input.insert(schema.naming.input(name), value.clone());
+                let field = schema.naming.input(name);
+                if name == "id"
+                    || name == "type"
+                    || schema.relationship_named(name).is_some()
+                    || relationship_inputs.contains(&field)
+                {
+                    continue;
+                }
+                input.insert(field, value.clone());
             }
         }
         if let Some(Value::Object(relationships)) = data.get("relationships") {
-            for (name, relationship) in relationships {
+            for (name, member) in relationships {
+                // check_relationships rejected every member the schema doesn't declare.
+                let Some(relationship) = schema.relationship_named(name) else {
+                    continue;
+                };
                 let id = |identifier: &Value| {
                     let id = identifier.get("id").cloned().unwrap_or(Value::Null);
-                    match schema.relationship_named(name) {
-                        Some(relationship) => relationship.inner.input_id(&id),
-                        None => id,
-                    }
+                    relationship.inner.input_id(&id)
                 };
-                let ids = match relationship.get("data") {
+                let ids = match member.get("data") {
                     Some(Value::Array(items)) => Value::Array(items.iter().map(id).collect()),
                     Some(Value::Null) => Value::Null,
                     Some(item) => id(item),
@@ -683,15 +895,25 @@ where
         .map_err(|error| JsonApiError::from_validation(error, |field| pointer(&schema, field)))
 }
 
+/// The JSON:API error of a write callback's failure: field errors (`InvalidInput`) point at
+/// the document member they came from, as validation errors do.
+fn write_error<M: Resource>(error: laravel::Error) -> JsonApiError {
+    match error.downcast_ref::<InvalidInput>() {
+        Some(invalid) => {
+            let schema = schema::<M>();
+            JsonApiError::invalid(invalid, |field| pointer(&schema, field))
+        }
+        None => error.into(),
+    }
+}
+
 /// Encode one model as the primary data of a response, with the request's includes.
 async fn single<M: Resource>(
-    server: &Server,
     model: M,
-    request: &Request,
+    context: &Context,
+    tree: &IncludeTree,
 ) -> Result<Map<String, Value>, JsonApiError> {
-    let parameters = parameters(request)?;
-    let (context, tree) = Context::for_request::<M>(&parameters, server.base_url(request))?;
-    let (data, included) = encoder::compound(vec![model], &tree, &context).await?;
+    let (data, included) = encoder::compound(vec![model], tree, context).await?;
     Ok(document(
         data.into_iter().next().unwrap_or(Value::Null),
         included,
@@ -707,19 +929,21 @@ where
     I: DeserializeOwned + ValidatesRequest + Send,
 {
     require_media_type(&request)?;
-    parameters(&request)?;
+    // Validated before anything is written: a bad include must not answer 400 after a create.
+    let (context, tree) =
+        Context::for_request::<M>(&single_parameters(&request)?, server.base_url(&request, 1))?;
     authorize(M::authorize(Action::Store, &request)).await?;
-    check_document::<M>(&request, None)?;
+    check_document::<M>(&request, None).await?;
     flatten_input::<M>(&mut request);
     let input = validate::<M, I>(&request).await?;
-    let model = create(input).await?;
+    let model = create(input).await.map_err(write_error::<M>)?;
     let location = format!(
         "{}/{}/{}",
-        server.url(&request),
+        Server::url(&request, 1),
         M::TYPE,
         M::META.key.get(&model)
     );
-    let document = single(server, model, &request).await?;
+    let document = single(model, &context, &tree).await?;
     Ok(
         JsonApiResponse::with_status(StatusCode::CREATED, Value::Object(document))
             .location(location),
@@ -736,14 +960,15 @@ where
     I: DeserializeOwned + ValidatesRequest + Send,
 {
     require_media_type(&request)?;
-    parameters(&request)?;
+    let (context, tree) =
+        Context::for_request::<M>(&single_parameters(&request)?, server.base_url(&request, 2))?;
     let model = find::<M>(id, &request).await?;
     authorize(M::authorize(Action::Update(&model), &request)).await?;
-    check_document::<M>(&request, Some(id))?;
+    check_document::<M>(&request, Some(id)).await?;
     flatten_input::<M>(&mut request);
     let input = validate::<M, I>(&request).await?;
-    let model = update(model, input).await?;
-    let document = single(server, model, &request).await?;
+    let model = update(model, input).await.map_err(write_error::<M>)?;
+    let document = single(model, &context, &tree).await?;
     Ok(JsonApiResponse::ok(Value::Object(document)))
 }
 
@@ -755,6 +980,6 @@ async fn destroy<M: Resource>(
 ) -> Result<JsonApiResponse, JsonApiError> {
     let model = find::<M>(id, request).await?;
     authorize(M::authorize(Action::Destroy(&model), request)).await?;
-    delete(model).await?;
+    delete(model).await.map_err(write_error::<M>)?;
     Ok(JsonApiResponse::no_content())
 }

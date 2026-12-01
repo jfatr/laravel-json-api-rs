@@ -31,6 +31,7 @@ mysql = ["laravel/database-mysql"]
 [dev-dependencies]
 laravel = { package = "laravel-rust", version = "0.1.1", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+anyhow = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

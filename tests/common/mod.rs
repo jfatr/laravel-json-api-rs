@@ -145,6 +145,9 @@ pub fn app_with(server: Server) -> Application {
         .with_migrations(migrations())
         .refresh_database()
         .seed(seed)
+        .with_providers(|providers| {
+            providers.add(laravel_json_api::service_provider());
+        })
         .with_routing(move |routing, _| {
             routing.routes(move |route| {
                 server.routes(route, |server| {

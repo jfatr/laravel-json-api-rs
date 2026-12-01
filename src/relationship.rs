@@ -85,6 +85,7 @@ impl<M: Resource> Relationship<M> {
     }
 
     /// Reject include paths through this relationship.
+    #[must_use = "Relationship is a builder: use the returned relationship"]
     pub fn not_includable(mut self) -> Self {
         self.includable = false;
         self
@@ -141,6 +142,10 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     ) -> Result<(), JsonApiError>;
 
     fn describe(&self, types: &mut BTreeMap<&'static str, BTreeSet<String>>);
+
+    /// The ids among `ids` that name no related resource: an id that isn't a valid key of the
+    /// related model, or whose row doesn't exist. One query.
+    fn missing<'a>(&'a self, ids: Vec<String>) -> BoxFuture<'a, laravel::Result<Vec<String>>>;
 
     /// The input value of a related id from a request document: the related model's key, so
     /// `"1"` reads as `1` for an integer key, or the id as sent when it isn't a valid key.
@@ -275,6 +280,33 @@ where
         base_url: Option<String>,
     ) -> Result<(Context, IncludeTree), JsonApiError> {
         Context::for_request::<R>(parameters, base_url)
+    }
+
+    fn missing<'a>(&'a self, ids: Vec<String>) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
+        Box::pin(async move {
+            let keys: Vec<R::Key> = ids
+                .iter()
+                .filter_map(|id| crate::schema::parse_key::<R>(id))
+                .collect();
+            let found: HashSet<String> = if keys.is_empty() {
+                HashSet::new()
+            } else {
+                crate::schema::base_query::<R>()
+                    .filter(R::META.key.is_in(keys))
+                    .get()
+                    .await?
+                    .iter()
+                    .map(|model| R::META.key.get(model).to_string())
+                    .collect()
+            };
+            Ok(ids
+                .into_iter()
+                .filter(|id| {
+                    crate::schema::parse_key::<R>(id)
+                        .is_none_or(|key| !found.contains(&key.to_string()))
+                })
+                .collect())
+        })
     }
 
     fn input_id(&self, id: &Value) -> Value {

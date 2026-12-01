@@ -23,7 +23,7 @@ requirement, so it combines with any 0.1.x application from 0.1.1 on.
 use laravel::model::{BelongsTo, HasMany, model};
 use laravel::routing::Router;
 use laravel::validation::Sometimes;
-use laravel_json_api::{Action, Filter, PagePagination, Resource, Schema, Server, to_many, to_one};
+use laravel_json_api::{Action, Filter, PagePagination, RenameAll, Resource, Schema, Server, to_many, to_one};
 
 #[model]
 pub struct Post {
@@ -44,6 +44,7 @@ impl Resource for Post {
     fn schema() -> Schema<Self> {
         Schema::new()
             // Every serialized column except the key is an attribute, in camel case.
+            .serde_rename_all(RenameAll::None) // the struct has no #[serde(rename_all)]
             .hidden(["user_id"])
             .attribute("excerpt", |post: &Post| post.title.chars().take(20).collect::<String>().into())
             .relationship(to_one!("author", Post::user))
@@ -94,6 +95,10 @@ pub struct UpdatePost {
     pub title: Sometimes<String>,
 }
 
+// Render the framework's own errors (invalid JSON body, 405, 404) as JSON:API error documents
+// when the client prefers JSON:API, as the PHP fork's ExceptionParser does.
+// Application::configure().with_providers(|providers| { providers.add(laravel_json_api::service_provider()); })
+
 pub fn routes(route: &mut Router) {
     Server::new("/api/v1").routes(route, |server| {
         server.resource::<Post>().store::<StorePost>().update::<UpdatePost>().destroy();
@@ -142,8 +147,20 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 
 - **Schemas** are built once per process from `Resource::schema` and cached by type.
 - **Attributes** are the model's columns as its `Serialize` writes them, minus the key and the
-  `hidden` fields, renamed with `Naming` (camel case by default), plus computed `attribute`s. A
-  `#[serde(skip)]` field never leaves the server.
+  `hidden` fields, named after the Rust field with `Naming` (camel case by default), plus
+  computed `attribute`s. A `#[serde(skip)]` field never leaves the server. A struct-wide
+  `#[serde(rename_all = "…")]` is understood: declare it with
+  `Schema::serde_rename_all(RenameAll::CamelCase)` (or `RenameAll::None` for a model without
+  one), as the PHP package declares names in the schema. Undeclared, the rule is inferred from the
+  serialized model and used only when the mapping is unambiguous; a model whose keys could belong
+  to two columns (a `#[serde(skip)]` field next to another that a rule maps to its name) fails
+  with an error asking for the declaration, and so does a declared rule that still leaves two
+  fields under one key. A field-level `#[serde(rename = "…")]` is not supported on an exposed model: the
+  framework doesn't publish the renamed key, so serving the model fails with an error naming
+  the key it can't place, and two fields that end up under one key fail the same way. A field
+  renamed to exactly another column's name can't be detected at all, so keep a value private
+  with `#[serde(skip)]` on its own field (or `hidden`), never by renaming. Expose a value under
+  another name with `Schema::attribute`.
 - **Relationships** wrap the model's relation methods. `to_one!` and `to_many!` read the relation
   field (`BelongsTo<T>`, `BelongsTo<Option<T>>`, `HasOne`, `HasMany`, `BelongsToMany`, …), so
   linkage is written for every relationship that is loaded and left out otherwise.
@@ -163,7 +180,28 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   `source.pointer` is `/data/attributes/{name}` or `/data/relationships/{name}`.
 - **Errors** are JSON:API error documents with the `application/vnd.api+json` content type. A
   `laravel::Error` keeps its status; a `5xx` is reported and says "Server Error" outside debug
-  mode.
+  mode. Add `laravel_json_api::service_provider()` to the application so the errors the
+  framework renders before a route's handler runs (a body that isn't JSON or is too large, a
+  method a resource doesn't register, a path no route matches) are JSON:API documents too, as
+  `ExceptionParser::renderer()` does in the PHP package. It decides as the fork's
+  `ExceptionParser::isRenderable`: by default only when the request's most preferred `Accept`
+  type is `application/vnd.api+json`; `service_provider().accepts_all()`, `.accepts_json()` and
+  `.accept(|error, request| …)` widen it like `acceptsAll()`, `acceptsJson()` and `accept()`.
+- **Content negotiation** follows JSON:API 1.0: any request whose `Content-Type` names the
+  JSON:API media type with media type parameters is a `415`, and so is a write whose body isn't
+  a JSON:API document; a request whose `Accept` lists the media type only with parameters is a
+  `406`.
+- **Request documents** are checked before validation: a `type` or `id` that doesn't match is a
+  `409`, a client-generated id a `403`, a relationship member the schema doesn't declare a `400`,
+  a related identifier of another type a `422` and one that names no resource a `404`, as the
+  fork's spec validators do.
+- **Single-resource routes** (show, related, relationship, store, update) reject `sort` and `page`
+  with a `400`; only the index sorts and paginates.
+- **Includes and authorization**: as in laravel-json-api (and its fork), `include` does not
+  consult `Action::ShowRelated` or `Action::ShowRelationship`; those guard their own routes.
+  Whether a relationship can be included is decided in the schema: `.not_includable()` (the
+  fork's `cannotEagerLoad()`) rejects include paths through it, and `Resource::scope` constrains
+  the primary resources. The fork's per-request `hidden(fn($request))` has no equivalent yet.
 - **Links** are on by default; `Server::links(false)` turns every `links` member off (the
   `Location` header of a `201` is still sent), like `jsonapi.links` in the PHP fork.
 
@@ -180,12 +218,16 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Authorizers per action, including related/relationship reads | ✓ | ✓ (`Resource::authorize`) |
 | `indexQuery` / `relatableQuery` scoping | ✓ | Partial: `Resource::scope` applies to every lookup of the type, not yet to included or related resources |
 | Store / update / destroy with validation and `source.pointer` | ✓ | ✓ |
-| Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | — |
+| Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | — (`405`) |
+| Related identifiers in a request document checked for type (`422`) and existence (`404`) | ✓ | ✓ |
 | Linkage of an unloaded `belongs_to` from its foreign key | ✓ | — (linkage only when loaded) |
 | `withCount` / countable relationships, meta per resource | ✓ | — |
 | Polymorphic (`morph_to`) relationships | ✓ | — |
-| Content negotiation on `Accept` (`406`) | ✓ | — (`415` on writes only) |
+| Content negotiation (`415` with media type parameters, `406` on `Accept`) | ✓ | ✓ |
+| Framework errors rendered as JSON:API (`ExceptionParser::renderer()`) | ✓ | ✓ (`service_provider()`, with `.accepts_all()`, `.accepts_json()` and `.accept(..)` for `acceptsAll()`, `acceptsJson()` and `accept()`) |
+| `canEagerLoad(closure)` / per-request `hidden($request)` on fields | ✓ | Partial: `not_includable()` only, fixed per schema |
 | Hash ids, soft deletes, field-level `readOnly`/`fillUsing` | ✓ | — (use the input type and `store_with`/`update_with`) |
+| Attribute names declared per field (`Str::make('ticketNumber', column)`) | ✓ | Partial: names come from the Rust fields through `Naming`; the model's serde `rename_all` is declared with `serde_rename_all` |
 | Multiple servers / versions | ✓ | ✓ (one `Server` per prefix) |
 
 ## Development

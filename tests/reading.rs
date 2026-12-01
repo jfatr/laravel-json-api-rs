@@ -302,6 +302,80 @@ async fn relationship_routes_return_linkage() {
 }
 
 #[tokio::test]
+async fn relationship_routes_validate_their_parameters() {
+    let app = app();
+    app.get("/api/v1/posts/1/relationships/author?include=author")
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.parameter", "include");
+    app.get("/api/v1/posts/1/relationships/author?fields[users]=password")
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.parameter", "fields[users]");
+    app.get("/api/v1/posts/1/relationships/author?fields[users]=name")
+        .await
+        .assert_ok();
+}
+
+#[tokio::test]
+async fn accept_must_allow_the_media_type_without_parameters() {
+    let app = app();
+    app.get("/api/v1/posts")
+        .header("accept", "application/vnd.api+json; ext=bulk")
+        .await
+        .assert_status(406)
+        .assert_header("content-type", "application/vnd.api+json")
+        .assert_json_path("errors.0.source.header", "Accept");
+    for accept in [
+        "application/vnd.api+json",
+        "*/*",
+        "application/vnd.api+json; ext=bulk, application/vnd.api+json",
+    ] {
+        app.get("/api/v1/posts")
+            .header("accept", accept)
+            .await
+            .assert_ok();
+    }
+}
+
+#[tokio::test]
+async fn framework_errors_are_json_api_when_json_api_is_the_preferred_type() {
+    let app = app();
+    app.get("/api/v1/ghosts")
+        .header("accept", "application/vnd.api+json")
+        .await
+        .assert_status(404)
+        .assert_header("content-type", "application/vnd.api+json")
+        .assert_json_path("errors.0.status", "404");
+    // As the PHP fork's ExceptionParser: neither the path nor a less preferred type decides.
+    for accept in ["text/html", "text/html, application/vnd.api+json;q=0.5"] {
+        let response = app.get("/api/v1/ghosts").header("accept", accept).await;
+        response.assert_status(404);
+        assert_ne!(
+            response.header("content-type"),
+            Some("application/vnd.api+json"),
+            "{accept}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn single_resource_routes_reject_sort_and_page() {
+    let app = app();
+    for (path, parameter) in [
+        ("/api/v1/posts/1?sort=title", "sort"),
+        ("/api/v1/posts/1/comments?page[number]=1", "page"),
+        ("/api/v1/posts/1/relationships/comments?sort=id", "sort"),
+    ] {
+        app.get(path)
+            .header("x-role", "admin")
+            .await
+            .assert_status(400)
+            .assert_json_path("errors.0.source.parameter", parameter);
+    }
+}
+
+#[tokio::test]
 async fn authorization_and_scope_apply_to_reads() {
     let app = app();
     app.get("/api/v1/posts/1/relationships/comments")

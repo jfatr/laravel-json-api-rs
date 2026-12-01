@@ -182,13 +182,21 @@ pub(crate) fn split_list(text: &str) -> Vec<String> {
 
 /// Parse `a[b][c]=v` pairs into nested objects; `a[]=v` appends to a list.
 fn parse_brackets(query: &str) -> Result<Map<String, Value>, JsonApiError> {
-    let mut root = Value::Object(Map::new());
+    // The root stays an object: only the segments below a parameter's name can be list
+    // indexes, so `?0=x` is a parameter named `0`, not a list.
+    let mut root = Map::new();
     for (key, value) in form_urlencoded::parse(query.as_bytes()) {
         let (head, mut rest) = match key.find('[') {
             Some(index) => (&key[..index], &key[index..]),
             None => (key.as_ref(), ""),
         };
-        let mut path = vec![head];
+        if head.is_empty() {
+            return Err(JsonApiError::bad_parameter(
+                key.as_ref(),
+                "The parameter name is empty.",
+            ));
+        }
+        let mut path = vec![];
         while !rest.is_empty() {
             let malformed =
                 || JsonApiError::bad_parameter(key.as_ref(), "The parameter name is malformed.");
@@ -196,20 +204,18 @@ fn parse_brackets(query: &str) -> Result<Map<String, Value>, JsonApiError> {
             let end = inner.find(']').ok_or_else(malformed)?;
             path.push(&inner[..end]);
             rest = &inner[end + 1..];
-            if path.len() > MAX_DEPTH {
+            if path.len() >= MAX_DEPTH {
                 return Err(JsonApiError::bad_parameter(
                     key.as_ref(),
                     "The parameter is nested too deeply.",
                 ));
             }
         }
-        insert(&mut root, &path, Value::String(value.into_owned()))
+        let member = root.entry(head).or_insert(Value::Null);
+        insert(member, &path, Value::String(value.into_owned()))
             .map_err(|detail| JsonApiError::bad_parameter(key.as_ref(), detail))?;
     }
-    match root {
-        Value::Object(map) => Ok(map),
-        _ => unreachable!("the root is always an object"),
-    }
+    Ok(root)
 }
 
 fn insert(target: &mut Value, path: &[&str], value: Value) -> Result<(), &'static str> {
@@ -222,7 +228,7 @@ fn insert(target: &mut Value, path: &[&str], value: Value) -> Result<(), &'stati
             *target = Value::Array(vec![]);
         }
         let Value::Array(items) = target else {
-            unreachable!()
+            unreachable!("the target was just made an array")
         };
         let index = if segment.is_empty() {
             items.len()
@@ -243,7 +249,7 @@ fn insert(target: &mut Value, path: &[&str], value: Value) -> Result<(), &'stati
         *target = Value::Object(Map::new());
     }
     let Value::Object(members) = target else {
-        unreachable!()
+        unreachable!("the target was just made an object")
     };
     insert(members.entry(*segment).or_insert(Value::Null), rest, value)
 }
@@ -285,6 +291,18 @@ mod tests {
         assert_eq!(parameters.page["size"], "10");
         let tree = parameters.include_tree();
         assert!(tree.child("comments").unwrap().child("author").is_some());
+    }
+
+    #[test]
+    fn top_level_names_are_object_keys() {
+        // `0` is a valid implementation-specific parameter name (JSON:API 1.0: member-name
+        // characters with at least one outside a-z), so it is read and ignored.
+        let parameters = QueryParameters::from_query("0=x&1[2]=y&include=author").unwrap();
+        assert_eq!(parameters.include, ["author"]);
+        for query in ["=x", "[]=x", "[a]=x"] {
+            let error = QueryParameters::from_query(query).unwrap_err();
+            assert_eq!(error.status().as_u16(), 400, "{query}");
+        }
     }
 
     #[test]

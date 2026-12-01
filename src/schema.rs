@@ -135,6 +135,7 @@ pub struct Schema<M> {
     pub(crate) default_sort: Vec<SortField>,
     pub(crate) pagination: Option<PagePagination>,
     pub(crate) max_depth: usize,
+    rename_all: Option<RenameAll>,
 }
 
 impl<M> fmt::Debug for Schema<M> {
@@ -171,10 +172,12 @@ impl<M: Resource> Schema<M> {
             default_sort: Vec::new(),
             pagination: None,
             max_depth: 1,
+            rename_all: None,
         }
     }
 
     /// Change how column names become attribute names.
+    #[must_use = "Schema is a builder: use the returned schema"]
     pub fn naming(mut self, naming: Naming) -> Self {
         self.naming = naming;
         self
@@ -182,12 +185,14 @@ impl<M: Resource> Schema<M> {
 
     /// Leave columns out of the attributes, by field or attribute name, such as foreign keys
     /// that a relationship already exposes.
+    #[must_use = "Schema is a builder: use the returned schema"]
     pub fn hidden<S: Into<String>>(mut self, fields: impl IntoIterator<Item = S>) -> Self {
         self.hidden.extend(fields.into_iter().map(Into::into));
         self
     }
 
     /// Add an attribute that the callback computes from the model.
+    #[must_use = "Schema is a builder: use the returned schema"]
     pub fn attribute(
         mut self,
         name: impl Into<String>,
@@ -198,12 +203,14 @@ impl<M: Resource> Schema<M> {
     }
 
     /// Add a relationship, usually with [`to_one!`](crate::to_one) or [`to_many!`](crate::to_many).
+    #[must_use = "Schema is a builder: use the returned schema"]
     pub fn relationship(mut self, relationship: Relationship<M>) -> Self {
         self.relationships.push(relationship);
         self
     }
 
     /// Allow a filter.
+    #[must_use = "Schema is a builder: use the returned schema"]
     pub fn filter(mut self, filter: Filter<M>) -> Self {
         self.filters.push(filter);
         self
@@ -211,6 +218,7 @@ impl<M: Resource> Schema<M> {
 
     /// Allow sorting by attributes, by attribute name, such as `createdAt`. Each sorts by the
     /// column whose attribute has that name, or by the snake case of the name.
+    #[must_use = "Schema is a builder: use the returned schema"]
     pub fn sortable<S: AsRef<str>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
         for name in names {
             let name = name.as_ref();
@@ -226,6 +234,7 @@ impl<M: Resource> Schema<M> {
     }
 
     /// Allow a sort with its own ordering.
+    #[must_use = "Schema is a builder: use the returned schema"]
     pub fn sort(mut self, sort: Sort<M>) -> Self {
         self.sorts.retain(|existing| existing.name != sort.name);
         self.sorts.push(sort);
@@ -233,6 +242,7 @@ impl<M: Resource> Schema<M> {
     }
 
     /// The sort to use when the request sends none, such as `-createdAt`.
+    #[must_use = "Schema is a builder: use the returned schema"]
     pub fn default_sort(mut self, sort: &str) -> Self {
         self.default_sort = crate::query::split_list(sort)
             .into_iter()
@@ -251,13 +261,27 @@ impl<M: Resource> Schema<M> {
     }
 
     /// Paginate the index.
+    #[must_use = "Schema is a builder: use the returned schema"]
     pub fn paginate(mut self, pagination: PagePagination) -> Self {
         self.pagination = Some(pagination);
         self
     }
 
+    /// Declare the `#[serde(rename_all = "…")]` rule the model's struct uses, such as
+    /// `RenameAll::CamelCase`, or `RenameAll::None` when it has none. The schema then maps
+    /// each column to its serialized key with that rule alone. Without a declaration the rule
+    /// is inferred from the serialized model, and a model whose keys could belong to more than
+    /// one column (a `#[serde(skip)]` field next to another that a rule maps to its name) fails
+    /// with an error asking for this declaration.
+    #[must_use = "Schema is a builder: use the returned schema"]
+    pub fn serde_rename_all(mut self, rule: RenameAll) -> Self {
+        self.rename_all = Some(rule);
+        self
+    }
+
     /// How many relationships deep an include path may go, such as 2 for `comments.author`.
     /// Defaults to 1, as in laravel-json-api.
+    #[must_use = "Schema is a builder: use the returned schema"]
     pub fn max_depth(mut self, depth: usize) -> Self {
         self.max_depth = depth;
         self
@@ -337,17 +361,23 @@ impl<M: Resource> Schema<M> {
         model: &M,
         context: &Context,
     ) -> Result<Map<String, Value>, laravel::Error> {
-        let Value::Object(mut serialized) =
-            serde_json::to_value(model).map_err(|error| laravel::Error::new(500, error))?
-        else {
-            return Err(laravel::Error::msg(format!(
-                "{} doesn't serialize as an object",
-                M::META.name
-            )));
+        let mut serialized = serialized_columns(model)?;
+        // A declared rule maps the columns on its own; without one it is inferred, and only
+        // an unambiguous mapping is used.
+        let rule = match self.rename_all {
+            Some(rule) => {
+                unique_claimants::<M>(&rule.claims::<M>(&serialized))?;
+                rule
+            }
+            None => RenameAll::of::<M>(&serialized)?,
         };
         let key = M::META.key.name();
         let mut attributes = Map::new();
         for field in M::META.columns {
+            // A column whose key serialization left out is `#[serde(skip)]`: not an attribute.
+            let Some(value) = serialized.remove(&rule.apply(field.field)) else {
+                continue;
+            };
             let name = self.naming.apply(field.field);
             if field.name == key
                 || self.is_hidden(field.field, &name)
@@ -355,9 +385,16 @@ impl<M: Resource> Schema<M> {
             {
                 continue;
             }
-            if let Some(value) = serialized.remove(field.field) {
-                attributes.insert(name, value);
-            }
+            attributes.insert(name, value);
+        }
+        if let Some(left) = serialized.keys().next() {
+            return Err(laravel::Error::msg(format!(
+                "{} serializes the key `{left}`, which belongs to no column: check that \
+                 `Schema::serde_rename_all` matches the model's `#[serde(rename_all)]`; a \
+                 field-level `#[serde(rename)]` isn't supported, expose the value with \
+                 `Schema::attribute`",
+                M::META.name
+            )));
         }
         for (name, value) in &self.computed {
             if context.wants(M::TYPE, name) {
@@ -468,6 +505,184 @@ impl Context {
     }
 }
 
+/// The model's columns as its `Serialize` writes them, without the entries of loaded relations
+/// and aggregates.
+///
+/// `Model::__without_relations` is the framework's hidden hook for code that only knows
+/// `M: Model`: `#[model]` generates `without_relations` as an inherent method, so it is the
+/// only generic way to drop those entries (AGENTS.md, rule 8).
+fn serialized_columns<M: Resource>(model: &M) -> Result<Map<String, Value>, laravel::Error> {
+    match serde_json::to_value(model.__without_relations()) {
+        Ok(Value::Object(columns)) => Ok(columns),
+        Ok(_) => Err(laravel::Error::msg(format!(
+            "{} doesn't serialize as an object",
+            M::META.name
+        ))),
+        Err(error) => Err(laravel::Error::new(500, error)),
+    }
+}
+
+/// The serde `#[serde(rename_all = "…")]` rule a model's struct uses, which
+/// [`Schema::serde_rename_all`] declares so the schema maps each column to its serialized key
+/// without inferring it.
+///
+/// Variants follow serde's rules; `None` also stands for serde's `lowercase` and `snake_case`,
+/// which keep `snake_case` field names as they are, and `Uppercase` for `SCREAMING_SNAKE_CASE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RenameAll {
+    /// No `rename_all`, `lowercase` or `snake_case`: keys are the field names.
+    None,
+    /// `UPPERCASE` or `SCREAMING_SNAKE_CASE`.
+    Uppercase,
+    /// `PascalCase`.
+    PascalCase,
+    /// `camelCase`.
+    CamelCase,
+    /// `kebab-case`.
+    KebabCase,
+    /// `SCREAMING-KEBAB-CASE`.
+    ScreamingKebabCase,
+}
+
+impl RenameAll {
+    const ALL: [Self; 6] = [
+        Self::None,
+        Self::Uppercase,
+        Self::PascalCase,
+        Self::CamelCase,
+        Self::KebabCase,
+        Self::ScreamingKebabCase,
+    ];
+
+    /// The model's one rule, inferred from the serialized object and used only when the mapping
+    /// it gives is unambiguous.
+    ///
+    /// A rule's score is the number of distinct present keys some field's key under it names.
+    /// The best rules are those with the top score. Each present key must have exactly one
+    /// claimant field under every best rule, and all best rules must agree on that claimant;
+    /// otherwise the columns can't be told apart (a `#[serde(skip)]` field and another that a
+    /// rule maps to its name), and serving the model fails rather than giving one field's value
+    /// to another. Keys that aren't serialized are never compared. `lowercase` and `snake_case`
+    /// keep a field name as it is, and `SCREAMING_SNAKE_CASE` gives the same key as `UPPERCASE`,
+    /// so they are `None` and `Upper`.
+    fn of<M: Model>(serialized: &Map<String, Value>) -> Result<Self, laravel::Error> {
+        // The columns of one embedded field share their field name: one claimant.
+        let claims = |rule: Self| {
+            let mut claims: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
+            for field in M::META.columns {
+                let key = rule.apply(field.field);
+                if serialized.contains_key(&key) {
+                    claims.entry(key).or_default().insert(field.field);
+                }
+            }
+            claims
+        };
+        let scored: Vec<_> = Self::ALL
+            .into_iter()
+            .map(|rule| (rule, claims(rule)))
+            .collect();
+        let top = scored
+            .iter()
+            .map(|(_, claims)| claims.len())
+            .max()
+            .unwrap_or(0);
+        let best: Vec<_> = scored
+            .into_iter()
+            .filter(|(_, claims)| claims.len() == top)
+            .collect();
+        for (_, claims) in &best {
+            unique_claimants::<M>(claims)?;
+        }
+        let (rule, first) = &best[0];
+        for (_, claims) in &best[1..] {
+            if let Some((key, fields)) = claims
+                .iter()
+                .find(|(key, fields)| first.get(*key) != Some(*fields))
+            {
+                let mut claimants: Vec<&str> = fields.iter().copied().collect();
+                claimants.extend(first.get(key).into_iter().flatten().copied());
+                return Err(ambiguous::<M>(key, &claimants));
+            }
+        }
+        Ok(*rule)
+    }
+
+    /// For each serialized key, the fields whose key under this rule it is. Keys that aren't
+    /// serialized are left out; the columns of one embedded field share their field name and
+    /// count as one claimant.
+    fn claims<M: Model>(
+        self,
+        serialized: &Map<String, Value>,
+    ) -> BTreeMap<String, BTreeSet<&'static str>> {
+        let mut claims: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
+        for field in M::META.columns {
+            let key = self.apply(field.field);
+            if serialized.contains_key(&key) {
+                claims.entry(key).or_default().insert(field.field);
+            }
+        }
+        claims
+    }
+
+    /// The key serde gives `field` under this rule: `serde_derive`'s
+    /// `RenameRule::apply_to_field` (internals/case.rs), rule for rule.
+    fn apply(self, field: &str) -> String {
+        match self {
+            Self::None => field.to_owned(),
+            Self::Uppercase => field.to_ascii_uppercase(),
+            Self::PascalCase => {
+                let mut pascal = String::with_capacity(field.len());
+                let mut capitalize = true;
+                for character in field.chars() {
+                    if character == '_' {
+                        capitalize = true;
+                    } else if capitalize {
+                        pascal.push(character.to_ascii_uppercase());
+                        capitalize = false;
+                    } else {
+                        pascal.push(character);
+                    }
+                }
+                pascal
+            }
+            Self::CamelCase => {
+                let pascal = Self::PascalCase.apply(field);
+                let mut characters = pascal.chars();
+                characters
+                    .next()
+                    .map(|first| first.to_ascii_lowercase().to_string() + characters.as_str())
+                    .unwrap_or_default()
+            }
+            Self::KebabCase => field.replace('_', "-"),
+            Self::ScreamingKebabCase => field.to_ascii_uppercase().replace('_', "-"),
+        }
+    }
+}
+
+/// Fail when a serialized key can belong to two fields: never give one field's value to another.
+fn unique_claimants<M: Model>(
+    claims: &BTreeMap<String, BTreeSet<&'static str>>,
+) -> Result<(), laravel::Error> {
+    match claims.iter().find(|(_, fields)| fields.len() > 1) {
+        Some((key, fields)) => Err(ambiguous::<M>(
+            key,
+            &fields.iter().copied().collect::<Vec<_>>(),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn ambiguous<M: Model>(key: &str, fields: &[&str]) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "{}: the serialized key `{key}` can belong to the fields `{}`, so the columns can't be \
+         told apart; declare the model's `#[serde(rename_all)]` with `Schema::serde_rename_all`, \
+         or rename the fields",
+        M::META.name,
+        fields.join("`, `")
+    ))
+}
+
 type Schemas = RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>;
 
 /// The cached schema of `M`, built on first use.
@@ -504,4 +719,11 @@ fn parse<T: DeserializeOwned>(text: &str) -> Option<T> {
     serde_json::from_value(Value::String(text.to_owned()))
         .ok()
         .or_else(|| serde_json::from_str(text).ok())
+}
+
+/// The query that every lookup of `M` starts from: what `M::query()` returns. `#[model]`
+/// generates `query` as an inherent function, so generic code reaches it through the
+/// framework's hidden `__query`, the function that `query` itself calls (AGENTS.md, rule 8).
+pub(crate) fn base_query<M: Model>() -> Builder<M> {
+    laravel::model::__query::<M>()
 }

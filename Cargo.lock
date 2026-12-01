@@ -1602,6 +1602,7 @@ dependencies = [
 name = "laravel-json-api"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "form_urlencoded",
  "laravel-rust",
  "serde",

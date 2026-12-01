@@ -176,6 +176,79 @@ async fn resources_without_write_routes_reject_writes() {
         .post("/api/v1/users")
         .json(json!({ "data": { "type": "users", "attributes": { "name": "Eve" } } }))
         .header("content-type", MEDIA_TYPE)
+        .header("accept", MEDIA_TYPE)
         .await;
-    assert_eq!(response.status().as_u16(), 405);
+    response
+        .assert_status(405)
+        .assert_header("content-type", MEDIA_TYPE)
+        .assert_json_path("errors.0.status", "405")
+        .assert_header_present("allow");
+}
+
+#[tokio::test]
+async fn query_parameters_are_validated_before_anything_is_written() {
+    let app = app();
+    app.post("/api/v1/posts?include=secrets")
+        .json(new_post())
+        .header("content-type", MEDIA_TYPE)
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.parameter", "include");
+    app.assert_database_count("posts", 3).await;
+    app.patch("/api/v1/posts/1?fields[posts]=password")
+        .json(
+            json!({ "data": { "type": "posts", "id": "1", "attributes": { "title": "Changed" } } }),
+        )
+        .header("content-type", MEDIA_TYPE)
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.parameter", "fields[posts]");
+    app.assert_database_has("posts", json!({ "id": 1, "title": "Rust" }))
+        .await;
+}
+
+#[tokio::test]
+async fn undeclared_relationship_members_are_rejected() {
+    let app = app();
+    app.patch("/api/v1/posts/1")
+        .json(
+            json!({ "data": { "type": "posts", "id": "1", "attributes": {},
+            "relationships": { "title": { "data": { "type": "users", "id": "1" } } } } }),
+        )
+        .header("content-type", MEDIA_TYPE)
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.pointer", "/data/relationships");
+    app.assert_database_has("posts", json!({ "id": 1, "title": "Rust" }))
+        .await;
+    app.post("/api/v1/posts?sort=title")
+        .json(new_post())
+        .header("content-type", MEDIA_TYPE)
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.parameter", "sort");
+    app.assert_database_count("posts", 3).await;
+}
+
+#[tokio::test]
+async fn only_the_document_data_reaches_validation_and_filling() {
+    let app = app();
+    app.patch("/api/v1/posts/1")
+        .json(
+            json!({ "title": "Outside", "data": { "type": "posts", "id": "1", "attributes": {} } }),
+        )
+        .header("content-type", MEDIA_TYPE)
+        .await
+        .assert_ok()
+        .assert_json_path("data.attributes.title", "Rust");
+    let mut body = new_post();
+    body["data"]["relationships"] = json!({});
+    body["data"]["attributes"]["author"] = json!(1);
+    app.post("/api/v1/posts")
+        .json(body)
+        .header("content-type", MEDIA_TYPE)
+        .await
+        .assert_status(422)
+        .assert_json_path("errors.0.source.pointer", "/data/relationships/author");
+    app.assert_database_count("posts", 3).await;
 }

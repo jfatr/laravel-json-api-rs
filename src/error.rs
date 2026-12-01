@@ -174,6 +174,27 @@ impl JsonApiError {
         }
     }
 
+    /// The error document of a framework error rendered with `status`, without reporting it.
+    ///
+    /// Field errors (`InvalidInput`) keep one error object per message. A `5xx` says
+    /// "Server Error" unless the application runs in debug mode, as the framework's own error
+    /// pages do. Any other status keeps the error's message as its detail, without the
+    /// [context](laravel::Error::context) added to it, which is for developers.
+    pub fn from_error(error: &laravel::Error, status: StatusCode) -> Self {
+        if let Some(invalid) = error.downcast_ref::<InvalidInput>() {
+            return Self::invalid(invalid, |field| format!("/{}", field.replace('.', "/")));
+        }
+        if status.is_server_error() {
+            let detail = if debug() {
+                error.to_string()
+            } else {
+                "Server Error".to_owned()
+            };
+            return Self::new(status, detail);
+        }
+        Self::new(status, client_message(error, status))
+    }
+
     /// The HTTP status of the response.
     pub const fn status(&self) -> StatusCode {
         self.status
@@ -191,23 +212,15 @@ impl JsonApiError {
 }
 
 impl From<laravel::Error> for JsonApiError {
+    /// Convert with the error's own status. A `5xx` is reported, as the framework reports the
+    /// failures it renders itself.
     fn from(error: laravel::Error) -> Self {
         let status = error.status();
-        if let Some(invalid) = error.downcast_ref::<InvalidInput>() {
-            return Self::invalid(invalid, |field| format!("/{}", field.replace('.', "/")));
-        }
+        let converted = Self::from_error(&error, status);
         if status.is_server_error() {
-            let debug =
-                laravel::context::Context::current().is_some() && laravel::config().app.debug;
-            let detail = if debug {
-                error.to_string()
-            } else {
-                "Server Error".to_owned()
-            };
             laravel::report(error);
-            return Self::new(status, detail);
         }
-        Self::new(status, error.to_string())
+        converted
     }
 }
 
@@ -215,6 +228,39 @@ impl From<ValidationError> for JsonApiError {
     fn from(error: ValidationError) -> Self {
         Self::from_validation(error, |field| format!("/{}", field.replace('.', "/")))
     }
+}
+
+/// The detail of a client error: its message without any context, which is for developers.
+///
+/// Laravel's own context entries are peeled off `Display` with `Error::chain`, which lists them
+/// first. When a single error remains (an `abort`, a typed error without source or context),
+/// its message is the detail. When more remain, the public API can't tell a context wrapped
+/// inside the error (`anyhow`'s) or a source from the error that set the status, so the detail
+/// is the status's reason phrase rather than text a developer meant to keep private.
+fn client_message(error: &laravel::Error, status: StatusCode) -> String {
+    let full = error.to_string();
+    let entries: Vec<String> = error.chain().map(ToString::to_string).collect();
+    let mut rest = full.as_str();
+    let mut index = 0;
+    while index < entries.len() && rest != entries[index] {
+        match rest.strip_prefix(&format!("{}: ", entries[index])) {
+            Some(after) => {
+                rest = after;
+                index += 1;
+            }
+            None => break,
+        }
+    }
+    if index + 1 == entries.len() && rest == entries[index] {
+        rest.to_owned()
+    } else {
+        status.canonical_reason().unwrap_or("Error").to_owned()
+    }
+}
+
+/// Whether the application runs in debug mode; `false` outside an application.
+fn debug() -> bool {
+    laravel::context::Context::current().is_some() && laravel::config().app.debug
 }
 
 impl fmt::Display for JsonApiError {
