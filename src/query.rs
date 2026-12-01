@@ -1,0 +1,304 @@
+//! The JSON:API query parameters: `include`, `fields[type]`, `sort`, `filter[..]` and `page[..]`.
+
+use crate::error::JsonApiError;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// The most bracket segments one parameter name may have, such as `filter[a][b]`.
+const MAX_DEPTH: usize = 8;
+/// The highest list index a parameter may name, such as `filter[ids][9999]`.
+const MAX_INDEX: usize = 1_000;
+
+/// One `sort` field: its name and direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortField {
+    /// The public field name, without the `-` prefix.
+    pub name: String,
+    /// Whether the request asked for descending order with a `-` prefix.
+    pub descending: bool,
+}
+
+/// The include paths of a request as a tree: `include=author,comments.author` has the children
+/// `author` and `comments`, and `comments` has the child `author`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IncludeTree {
+    children: BTreeMap<String, IncludeTree>,
+}
+
+impl IncludeTree {
+    /// Build the tree of dotted paths, such as `comments.author`.
+    pub fn from_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut tree = Self::default();
+        for path in paths {
+            let mut node = &mut tree;
+            for segment in path.split('.') {
+                node = node.children.entry(segment.to_owned()).or_default();
+            }
+        }
+        tree
+    }
+
+    /// The relationships this level includes, with the paths below each.
+    pub fn children(&self) -> impl Iterator<Item = (&str, &Self)> {
+        self.children
+            .iter()
+            .map(|(name, tree)| (name.as_str(), tree))
+    }
+
+    /// The paths below `name`, when this level includes it.
+    pub fn child(&self, name: &str) -> Option<&Self> {
+        self.children.get(name)
+    }
+
+    /// Whether the tree includes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.children.is_empty()
+    }
+}
+
+/// The JSON:API query parameters of one request.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QueryParameters {
+    /// The dotted include paths, in request order.
+    pub include: Vec<String>,
+    /// The sparse fieldsets, by resource type.
+    pub fields: HashMap<String, HashSet<String>>,
+    /// The sort fields, in precedence order.
+    pub sort: Vec<SortField>,
+    /// The `filter` member: one value per filter name. Values are strings, lists or objects.
+    pub filter: Map<String, Value>,
+    /// The `page` member, such as `number` and `size`.
+    pub page: Map<String, Value>,
+}
+
+impl QueryParameters {
+    /// Read the parameters of a URL query string, such as
+    /// `include=author&fields[posts]=title&sort=-createdAt&filter[status]=open&page[size]=10`.
+    ///
+    /// A leading `?` is optional. Parameters other than the five JSON:API families are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `400` whose error names the parameter when a family has the wrong shape, such
+    /// as `include[]=x`, `fields=title` or `filter=x`, or when a bracketed name is malformed.
+    pub fn from_query(query: &str) -> Result<Self, JsonApiError> {
+        let tree = parse_brackets(query.trim_start_matches('?'))?;
+        let mut parameters = Self::default();
+
+        if let Some(value) = tree.get("include") {
+            let text = value.as_str().ok_or_else(|| {
+                JsonApiError::bad_parameter("include", "The include parameter must be a string.")
+            })?;
+            for path in split_list(text) {
+                if path.split('.').any(str::is_empty) {
+                    return Err(JsonApiError::bad_parameter(
+                        "include",
+                        format!("Include path {path} is not valid."),
+                    ));
+                }
+                if !parameters.include.contains(&path) {
+                    parameters.include.push(path);
+                }
+            }
+        }
+
+        if let Some(value) = tree.get("fields") {
+            let Value::Object(types) = value else {
+                return Err(JsonApiError::bad_parameter(
+                    "fields",
+                    "The fields parameter must name resource types, such as fields[posts]=title.",
+                ));
+            };
+            for (kind, fields) in types {
+                let text = fields.as_str().ok_or_else(|| {
+                    JsonApiError::bad_parameter(
+                        format!("fields[{kind}]"),
+                        "A fieldset must be a string.",
+                    )
+                })?;
+                parameters
+                    .fields
+                    .insert(kind.clone(), split_list(text).into_iter().collect());
+            }
+        }
+
+        if let Some(value) = tree.get("sort") {
+            let text = value.as_str().ok_or_else(|| {
+                JsonApiError::bad_parameter("sort", "The sort parameter must be a string.")
+            })?;
+            for field in split_list(text) {
+                let (name, descending) = match field.strip_prefix('-') {
+                    Some(name) => (name, true),
+                    None => (field.as_str(), false),
+                };
+                if name.is_empty() {
+                    return Err(JsonApiError::bad_parameter(
+                        "sort",
+                        "Sort fields must not be empty.",
+                    ));
+                }
+                parameters.sort.push(SortField {
+                    name: name.to_owned(),
+                    descending,
+                });
+            }
+        }
+
+        for (family, target) in [
+            ("filter", &mut parameters.filter),
+            ("page", &mut parameters.page),
+        ] {
+            match tree.get(family) {
+                None => {}
+                Some(Value::Object(members)) => target.clone_from(members),
+                Some(_) => {
+                    return Err(JsonApiError::bad_parameter(
+                        family,
+                        format!(
+                            "The {family} parameter must be an object, such as {family}[name]=value."
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok(parameters)
+    }
+
+    /// The include paths as a tree.
+    pub fn include_tree(&self) -> IncludeTree {
+        IncludeTree::from_paths(self.include.iter().map(String::as_str))
+    }
+}
+
+/// Split a comma-separated list, trimming each item and dropping empty ones.
+pub(crate) fn split_list(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Parse `a[b][c]=v` pairs into nested objects; `a[]=v` appends to a list.
+fn parse_brackets(query: &str) -> Result<Map<String, Value>, JsonApiError> {
+    let mut root = Value::Object(Map::new());
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        let (head, mut rest) = match key.find('[') {
+            Some(index) => (&key[..index], &key[index..]),
+            None => (key.as_ref(), ""),
+        };
+        let mut path = vec![head];
+        while !rest.is_empty() {
+            let malformed =
+                || JsonApiError::bad_parameter(key.as_ref(), "The parameter name is malformed.");
+            let inner = rest.strip_prefix('[').ok_or_else(malformed)?;
+            let end = inner.find(']').ok_or_else(malformed)?;
+            path.push(&inner[..end]);
+            rest = &inner[end + 1..];
+            if path.len() > MAX_DEPTH {
+                return Err(JsonApiError::bad_parameter(
+                    key.as_ref(),
+                    "The parameter is nested too deeply.",
+                ));
+            }
+        }
+        insert(&mut root, &path, Value::String(value.into_owned()))
+            .map_err(|detail| JsonApiError::bad_parameter(key.as_ref(), detail))?;
+    }
+    match root {
+        Value::Object(map) => Ok(map),
+        _ => unreachable!("the root is always an object"),
+    }
+}
+
+fn insert(target: &mut Value, path: &[&str], value: Value) -> Result<(), &'static str> {
+    let Some((segment, rest)) = path.split_first() else {
+        *target = value;
+        return Ok(());
+    };
+    if segment.is_empty() || segment.bytes().all(|byte| byte.is_ascii_digit()) {
+        if !target.is_array() {
+            *target = Value::Array(vec![]);
+        }
+        let Value::Array(items) = target else {
+            unreachable!()
+        };
+        let index = if segment.is_empty() {
+            items.len()
+        } else {
+            segment
+                .parse()
+                .map_err(|_| "The list index is not valid.")?
+        };
+        if index > MAX_INDEX {
+            return Err("The list index is too large.");
+        }
+        if items.len() <= index {
+            items.resize(index + 1, Value::Null);
+        }
+        return insert(&mut items[index], rest, value);
+    }
+    if !target.is_object() {
+        *target = Value::Object(Map::new());
+    }
+    let Value::Object(members) = target else {
+        unreachable!()
+    };
+    insert(members.entry(*segment).or_insert(Value::Null), rest, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_every_family() {
+        let parameters = QueryParameters::from_query(
+            "?include=author,comments.author&fields[posts]=title,%20body&sort=-createdAt,title\
+             &filter[status]=open&filter[author][id]=1&filter[tags][]=a&filter[tags][]=b&page[size]=10",
+        )
+        .unwrap();
+        assert_eq!(parameters.include, ["author", "comments.author"]);
+        assert_eq!(
+            parameters.fields["posts"],
+            HashSet::from(["title".into(), "body".into()])
+        );
+        assert_eq!(
+            parameters.sort,
+            [
+                SortField {
+                    name: "createdAt".into(),
+                    descending: true
+                },
+                SortField {
+                    name: "title".into(),
+                    descending: false
+                },
+            ]
+        );
+        assert_eq!(
+            Value::Object(parameters.filter.clone()),
+            json!({ "status": "open", "author": { "id": "1" }, "tags": ["a", "b"] })
+        );
+        assert_eq!(parameters.page["size"], "10");
+        let tree = parameters.include_tree();
+        assert!(tree.child("comments").unwrap().child("author").is_some());
+    }
+
+    #[test]
+    fn rejects_malformed_families() {
+        for query in [
+            "fields=title",
+            "filter=x",
+            "include[]=x",
+            "sort=-",
+            "include=a..b",
+            "filter[a=1",
+        ] {
+            let error = QueryParameters::from_query(query).unwrap_err();
+            assert_eq!(error.status().as_u16(), 400, "{query}");
+        }
+    }
+}
