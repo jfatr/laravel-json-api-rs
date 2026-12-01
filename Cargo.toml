@@ -40,3 +40,5 @@ missing_debug_implementations = "warn"
 [lints.clippy]
 redundant_clone = "warn"
 needless_collect = "warn"
+missing_errors_doc = "warn"
+doc_markdown = "warn"
