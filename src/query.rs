@@ -75,12 +75,16 @@ impl QueryParameters {
     /// Read the parameters of a URL query string, such as
     /// `include=author&fields[posts]=title&sort=-createdAt&filter[status]=open&page[size]=10`.
     ///
-    /// A leading `?` is optional. Parameters other than the five JSON:API families are ignored.
+    /// A leading `?` is optional. Implementation-specific parameters, whose name is a legal
+    /// member name with a character outside a-z (such as `fooBar` or `0`), are ignored.
     ///
     /// # Errors
     ///
     /// Returns a `400` whose error names the parameter when a family has the wrong shape, such
-    /// as `include[]=x`, `fields=title` or `filter=x`, or when a bracketed name is malformed.
+    /// as `include[]=x`, `fields=title` or `filter=x`, or when a bracketed name is malformed. It
+    /// also returns a `400` for an empty name and for any other parameter: an unknown name made
+    /// only of a-z, which JSON:API 1.0 reserves (such as `limit`), or a name that isn't a legal
+    /// member name (such as `_x`).
     pub fn from_query(query: &str) -> Result<Self, JsonApiError> {
         let tree = parse_brackets(query.trim_start_matches('?'))?;
         let mut parameters = Self::default();
@@ -180,6 +184,31 @@ pub(crate) fn split_list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The query parameter families JSON:API 1.0 defines.
+const FAMILIES: [&str; 5] = ["include", "fields", "sort", "filter", "page"];
+
+/// Whether `name` is a legal member name (JSON:API 1.0, Member Names): not empty; letters,
+/// digits and characters from U+0080 on, with `-`, `_` and space allowed only in the middle.
+fn is_member_name(name: &str) -> bool {
+    let allowed = |character: char| character.is_ascii_alphanumeric() || character >= '\u{80}';
+    let inner = |character: char| allowed(character) || matches!(character, '-' | '_' | ' ');
+    let (Some(first), Some(last)) = (name.chars().next(), name.chars().last()) else {
+        return false;
+    };
+    allowed(first) && allowed(last) && name.chars().all(inner)
+}
+
+/// Whether `name` is an implementation-specific query parameter, which this crate ignores:
+/// a legal member name with at least one character outside a-z. Names made only of a-z are
+/// reserved for the specification, so an unknown one is a `400`, as is a name that isn't a
+/// legal member name.
+fn is_implementation_specific(name: &str) -> bool {
+    is_member_name(name)
+        && name
+            .chars()
+            .any(|character| !character.is_ascii_lowercase())
+}
+
 /// Parse `a[b][c]=v` pairs into nested objects; `a[]=v` appends to a list.
 fn parse_brackets(query: &str) -> Result<Map<String, Value>, JsonApiError> {
     // The root stays an object: only the segments below a parameter's name can be list
@@ -196,6 +225,7 @@ fn parse_brackets(query: &str) -> Result<Map<String, Value>, JsonApiError> {
                 "The parameter name is empty.",
             ));
         }
+        let family = FAMILIES.contains(&head);
         let mut path = vec![];
         while !rest.is_empty() {
             let malformed =
@@ -204,12 +234,30 @@ fn parse_brackets(query: &str) -> Result<Map<String, Value>, JsonApiError> {
             let end = inner.find(']').ok_or_else(malformed)?;
             path.push(&inner[..end]);
             rest = &inner[end + 1..];
-            if path.len() >= MAX_DEPTH {
+            if family && path.len() >= MAX_DEPTH {
                 return Err(JsonApiError::bad_parameter(
                     key.as_ref(),
                     "The parameter is nested too deeply.",
                 ));
             }
+        }
+        if !family {
+            // An implementation-specific parameter, whole name included, is ignored: from_query
+            // never reads it, so neither the depth nor the index limit applies to it. An empty
+            // segment (`[]`) appends to a list.
+            let legal = is_implementation_specific(head)
+                && path
+                    .iter()
+                    .all(|segment| segment.is_empty() || is_member_name(segment));
+            if legal {
+                continue;
+            }
+            // The parameter as sent: a rejected bracket segment must not point at a valid
+            // parameter of the same base name.
+            return Err(JsonApiError::bad_parameter(
+                key.as_ref(),
+                format!("Query parameter {key} is not allowed."),
+            ));
         }
         let member = root.entry(head).or_insert(Value::Null);
         insert(member, &path, Value::String(value.into_owned()))
@@ -302,6 +350,53 @@ mod tests {
         for query in ["=x", "[]=x", "[a]=x"] {
             let error = QueryParameters::from_query(query).unwrap_err();
             assert_eq!(error.status().as_u16(), 400, "{query}");
+        }
+    }
+
+    #[test]
+    fn unknown_reserved_names_are_rejected_and_implementation_specific_ones_ignored() {
+        for query in [
+            "limit=1",
+            "foo[a]=1",
+            "_x=1",
+            "-foo=1",
+            "foo!=1",
+            "fooBar[=x",
+            "fooBar[_]=x",
+            "fooBar[a[b]=x",
+        ] {
+            let error = QueryParameters::from_query(query).unwrap_err();
+            assert_eq!(error.status().as_u16(), 400, "{query}");
+        }
+        for query in [
+            "0=x",
+            "fooBar=1",
+            "foo-bar=1",
+            "foo_bar=1",
+            "fooBar[1001]=x",
+            "fooBar[a][b][c][d][e][f][g][h][i]=x",
+            "fooBar[]=x",
+        ] {
+            assert!(QueryParameters::from_query(query).is_ok(), "{query}");
+        }
+        for query in ["include[]=x", "filter[a=1"] {
+            assert_eq!(
+                QueryParameters::from_query(query)
+                    .unwrap_err()
+                    .status()
+                    .as_u16(),
+                400,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_parameter_is_reported_as_sent() {
+        for (query, parameter) in [("fooBar=1&fooBar[_]=x", "fooBar[_]"), ("limit=1", "limit")] {
+            let error = QueryParameters::from_query(query).unwrap_err();
+            let source = error.errors()[0].source.as_ref().unwrap();
+            assert_eq!(source.parameter.as_deref(), Some(parameter), "{query}");
         }
     }
 

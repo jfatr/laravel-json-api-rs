@@ -978,6 +978,7 @@ async fn destroy<M: Resource>(
     request: &Request,
     delete: DeleteFn<M>,
 ) -> Result<JsonApiResponse, JsonApiError> {
+    single_parameters(request)?;
     let model = find::<M>(id, request).await?;
     authorize(M::authorize(Action::Destroy(&model), request)).await?;
     delete(model).await.map_err(write_error::<M>)?;

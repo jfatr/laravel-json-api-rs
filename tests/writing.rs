@@ -170,6 +170,17 @@ async fn destroy_is_authorized_and_deletes_the_row() {
 }
 
 #[tokio::test]
+async fn unknown_reserved_query_parameters_reject_a_delete() {
+    let app = app();
+    app.delete("/api/v1/posts/2?limit=1")
+        .header("x-role", "admin")
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.parameter", "limit");
+    app.assert_database_count("posts", 3).await;
+}
+
+#[tokio::test]
 async fn resources_without_write_routes_reject_writes() {
     let app = app();
     let response = app

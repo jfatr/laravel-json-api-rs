@@ -195,8 +195,12 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   `409`, a client-generated id a `403`, a relationship member the schema doesn't declare a `400`,
   a related identifier of another type a `422` and one that names no resource a `404`, as the
   fork's spec validators do.
-- **Single-resource routes** (show, related, relationship, store, update) reject `sort` and `page`
-  with a `400`; only the index sorts and paginates.
+- **Single-resource routes** (show, related, relationship, store, update, destroy) reject `sort`
+  and `page` with a `400`; only the index sorts and paginates.
+- **Query parameter names** follow JSON:API 1.0: names made only of a-z are reserved for the
+  specification, so one the crate doesn't know (`?limit=1`) is a `400`, and so is a name that
+  isn't a legal member name (`?_x=1`); an implementation-specific name, with a character outside
+  a-z (`?fooBar=1`, `?0=x`), is ignored. The PHP package ignores unknown names instead.
 - **Includes and authorization**: as in laravel-json-api (and its fork), `include` does not
   consult `Action::ShowRelated` or `Action::ShowRelationship`; those guard their own routes.
   Whether a relationship can be included is decided in the schema: `.not_includable()` (the
@@ -224,6 +228,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | `withCount` / countable relationships, meta per resource | ✓ | — |
 | Polymorphic (`morph_to`) relationships | ✓ | — |
 | Content negotiation (`415` with media type parameters, `406` on `Accept`) | ✓ | ✓ |
+| Unknown reserved query parameters (`?limit=1`) answer `400` | — (ignored) | ✓ (JSON:API 1.0 MUST) |
 | Framework errors rendered as JSON:API (`ExceptionParser::renderer()`) | ✓ | ✓ (`service_provider()`, with `.accepts_all()`, `.accepts_json()` and `.accept(..)` for `acceptsAll()`, `acceptsJson()` and `accept()`) |
 | `canEagerLoad(closure)` / per-request `hidden($request)` on fields | ✓ | Partial: `not_includable()` only, fixed per schema |
 | Hash ids, soft deletes, field-level `readOnly`/`fillUsing` | ✓ | — (use the input type and `store_with`/`update_with`) |
