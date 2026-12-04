@@ -136,28 +136,42 @@ pub fn app() -> Application {
 }
 
 pub fn app_with(server: Server) -> Application {
+    application(migrations(), seed, move |route| {
+        server.routes(route, |server| {
+            server
+                .resource::<Post>()
+                .store::<StorePost>()
+                .update::<UpdatePost>()
+                .destroy();
+            server.resource::<User>();
+            server.resource::<Comment>();
+        });
+    })
+}
+
+/// A test application on in-memory SQLite with `migrations`, seeded by `seed`, the crate's
+/// service provider and the routes that `routes` registers.
+pub fn application<S, F>(
+    migrations: db::Migrations,
+    seed: S,
+    routes: impl FnOnce(&mut laravel::routing::Router) + 'static,
+) -> Application
+where
+    S: FnOnce() -> F + Send + 'static,
+    F: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
+{
     Application::configure()
         .for_testing("./")
         .with_env("DB_CONNECTION", "sqlite")
         .with_env("DATABASE_URL", "sqlite::memory:")
-        .with_migrations(migrations())
+        .with_migrations(migrations)
         .refresh_database()
         .seed(seed)
         .with_providers(|providers| {
             providers.add(laravel_json_api::service_provider());
         })
         .with_routing(move |routing, _| {
-            routing.routes(move |route| {
-                server.routes(route, |server| {
-                    server
-                        .resource::<Post>()
-                        .store::<StorePost>()
-                        .update::<UpdatePost>()
-                        .destroy();
-                    server.resource::<User>();
-                    server.resource::<Comment>();
-                });
-            });
+            routing.routes(routes);
         })
         .create()
 }

@@ -2,6 +2,8 @@
 
 #![allow(missing_docs)]
 
+mod common;
+
 use laravel::http::Request;
 use laravel::model::{BelongsTo, BelongsToMany, HasMany, create, model};
 use laravel::testing::prelude::*;
@@ -111,6 +113,19 @@ impl Resource for Tag {
     fn schema() -> Schema<Self> {
         Schema::new()
     }
+
+    /// `x-hide-tag` hides one tag from the request.
+    fn scope(request: &Request, query: db::Builder<Self>) -> laravel::Result<db::Builder<Self>> {
+        Ok(
+            match request
+                .header("x-hide-tag")
+                .and_then(|tag| tag.parse::<i64>().ok())
+            {
+                Some(tag) => query.filter(Tag::id.ne(tag)),
+                None => query,
+            },
+        )
+    }
 }
 
 impl Resource for Note {
@@ -126,27 +141,14 @@ impl Resource for Note {
 db::migrations!(fn migrations = "tests/relationship_writes_migrations");
 
 fn app() -> Application {
-    Application::configure()
-        .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
-        .with_migrations(migrations())
-        .refresh_database()
-        .seed(seed)
-        .with_providers(|providers| {
-            providers.add(laravel_json_api::service_provider());
-        })
-        .with_routing(|routing, _| {
-            routing.routes(|route| {
-                Server::new("/api").routes(route, |server| {
-                    server.resource::<Article>().update_relationships();
-                    server.resource::<Author>().update_relationships();
-                    server.resource::<Tag>();
-                    server.resource::<Note>().update_relationships();
-                });
-            });
-        })
-        .create()
+    common::application(migrations(), seed, |route| {
+        Server::new("/api").routes(route, |server| {
+            server.resource::<Article>().update_relationships();
+            server.resource::<Author>().update_relationships();
+            server.resource::<Tag>();
+            server.resource::<Note>().update_relationships();
+        });
+    })
 }
 
 /// Authors 1 (Ann) and 2 (Bob); article 1 by Ann with tags 1 and 2 and note 1, article 2 with
@@ -183,17 +185,6 @@ async fn seed() -> laravel::Result<()> {
     Ok(())
 }
 
-fn ids(document: &serde_json::Value) -> Vec<String> {
-    let mut ids: Vec<String> = document["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|identifier| identifier["id"].as_str().unwrap().to_owned())
-        .collect();
-    ids.sort();
-    ids
-}
-
 fn tags(ids: &[&str]) -> serde_json::Value {
     json!({ "data": ids.iter().map(|id| json!({ "type": "tags", "id": id })).collect::<Vec<_>>() })
 }
@@ -201,20 +192,12 @@ fn tags(ids: &[&str]) -> serde_json::Value {
 #[tokio::test]
 async fn patch_replaces_a_belongs_to_many_relationship() {
     let app = app();
-    let response = app
-        .patch("/api/articles/1/relationships/tags")
+    // The relationship ends up as requested: 204 (JSON:API 1.0 §Responses).
+    app.patch("/api/articles/1/relationships/tags")
         .json(tags(&["2", "3", "3"]))
         .header("content-type", MEDIA_TYPE)
-        .await;
-    response
-        .assert_status(200)
-        .assert_header("content-type", MEDIA_TYPE)
-        .assert_json_path(
-            "links.self",
-            "http://localhost/api/articles/1/relationships/tags",
-        )
-        .assert_json_path("links.related", "http://localhost/api/articles/1/tags");
-    assert_eq!(ids(&response.json()), ["2", "3"]);
+        .await
+        .assert_status(204);
     app.assert_database_count("article_tag", 2).await;
     app.assert_database_missing("article_tag", json!({ "article_id": 1, "tag_id": 1 }))
         .await;
@@ -223,9 +206,52 @@ async fn patch_replaces_a_belongs_to_many_relationship() {
         .json(json!({ "data": [] }))
         .header("content-type", MEDIA_TYPE)
         .await
-        .assert_status(200)
-        .assert_json_path("data", json!([]));
+        .assert_status(204);
     app.assert_database_count("article_tag", 0).await;
+}
+
+#[tokio::test]
+async fn writes_respect_links_the_related_scope_hides() {
+    let app = app();
+    // Tag 1 is hidden from these requests. A replace can't be complete, so it is refused
+    // (JSON:API 1.0 §Updating To-Many Relationships) and nothing changes.
+    app.patch("/api/articles/1/relationships/tags")
+        .json(tags(&["3"]))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-hide-tag", "1")
+        .await
+        .assert_status(403);
+    app.assert_database_count("article_tag", 2).await;
+
+    // Removing it is a 404, as linking it is: it doesn't exist for the request.
+    app.delete("/api/articles/1/relationships/tags")
+        .json(tags(&["1"]))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-role", "admin")
+        .header("x-hide-tag", "1")
+        .await
+        .assert_status(404)
+        .assert_json_path("errors.0.source.pointer", "/data/0");
+    app.post("/api/articles/2/relationships/tags")
+        .json(tags(&["1"]))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-hide-tag", "1")
+        .await
+        .assert_status(404)
+        .assert_json_path("errors.0.source.pointer", "/data/0");
+    app.assert_database_has("article_tag", json!({ "article_id": 1, "tag_id": 1 }))
+        .await;
+    app.assert_database_count("article_tag", 2).await;
+
+    // The same for a has_many relationship: articles 1 is Ann's, but hidden by x-author 2.
+    app.patch("/api/authors/1/relationships/articles")
+        .json(json!({ "data": [] }))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-author", "2")
+        .await
+        .assert_status(403);
+    app.assert_database_has("articles", json!({ "id": 1, "author_id": 1 }))
+        .await;
 }
 
 #[tokio::test]
@@ -269,8 +295,7 @@ async fn patch_sets_and_clears_a_belongs_to_foreign_key() {
         .json(json!({ "data": { "type": "authors", "id": "2" } }))
         .header("content-type", MEDIA_TYPE)
         .await
-        .assert_status(200)
-        .assert_json_path("data", json!({ "type": "authors", "id": "2" }));
+        .assert_status(204);
     app.assert_database_has("articles", json!({ "id": 2, "author_id": 2 }))
         .await;
 
@@ -278,8 +303,7 @@ async fn patch_sets_and_clears_a_belongs_to_foreign_key() {
         .json(json!({ "data": null }))
         .header("content-type", MEDIA_TYPE)
         .await
-        .assert_status(200)
-        .assert_json_path("data", serde_json::Value::Null);
+        .assert_status(204);
     app.assert_database_has("articles", json!({ "id": 2, "author_id": null }))
         .await;
 }
@@ -344,13 +368,11 @@ async fn has_many_writes_move_the_related_foreign_keys() {
         .await;
 
     // Bob becomes the author of exactly article 1: Ann keeps none.
-    let response = app
-        .patch("/api/authors/2/relationships/articles")
+    app.patch("/api/authors/2/relationships/articles")
         .json(json!({ "data": [{ "type": "articles", "id": "1" }] }))
         .header("content-type", MEDIA_TYPE)
-        .await;
-    response.assert_status(200);
-    assert_eq!(ids(&response.json()), ["1"]);
+        .await
+        .assert_status(204);
     app.assert_database_has("articles", json!({ "id": 1, "author_id": 2 }))
         .await;
     app.assert_database_has("articles", json!({ "id": 2, "author_id": 1 }))
@@ -372,8 +394,7 @@ async fn has_many_writes_move_the_related_foreign_keys() {
         .json(json!({ "data": [] }))
         .header("content-type", MEDIA_TYPE)
         .await
-        .assert_status(200)
-        .assert_json_path("data", json!([]));
+        .assert_status(204);
     app.assert_database_has("articles", json!({ "id": 2, "author_id": null }))
         .await;
 }
@@ -446,7 +467,10 @@ async fn relationship_documents_are_checked() {
             400,
             "/data",
         ),
-        (json!({ "meta": {} }).to_string(), 400, "/"),
+        // The whole document (JSON Pointer "").
+        (json!({ "meta": {} }).to_string(), 400, ""),
+        ("[]".to_owned(), 400, ""),
+        (json!({ "data": [], "errors": [] }).to_string(), 400, ""),
     ];
     for (body, status, pointer) in cases {
         app.patch("/api/articles/1/relationships/tags")
@@ -471,6 +495,16 @@ async fn relationship_documents_are_checked() {
         .await
         .assert_status(404);
     app.assert_database_count("article_tag", 2).await;
+
+    // Removing a resource that doesn't exist succeeds, and removes the rest.
+    app.delete("/api/articles/1/relationships/tags")
+        .json(tags(&["9", "2"]))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-role", "admin")
+        .await
+        .assert_status(204);
+    app.assert_database_missing("article_tag", json!({ "article_id": 1, "tag_id": 2 }))
+        .await;
 
     // A body that isn't a JSON:API document.
     app.patch("/api/articles/1/relationships/tags")

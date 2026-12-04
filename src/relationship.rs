@@ -4,10 +4,14 @@ use crate::document::{Included, identifier};
 use crate::encoder;
 use crate::error::JsonApiError;
 use crate::query::IncludeTree;
-use crate::schema::{Context, Resource, schema};
+use crate::schema::{
+    Context, Resource, column_of, connection_of, key_of, query_on, related_connection, schema,
+};
 use laravel::db::{Builder, IntoExpr, Values};
+use laravel::http::Request;
 use laravel::model::{
     Column, ComparableTo, IntoEager, IntoKeys, ManyToMany, Model, ModelList, Relation,
+    UpdateBuilder,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -67,13 +71,17 @@ impl<M: Resource> Relationship<M> {
         Self::new(name, relation, Loaded::One(loaded), None)
     }
 
-    /// A writable to-one relationship through a `#[belongs_to]` relation, whose foreign key is
-    /// the column `foreign_key` of this model, such as
+    /// A writable to-one relationship through a `#[belongs_to]` relation that refers to the
+    /// related model's key, whose foreign key is the column `foreign_key` of this model, such as
     /// `Relationship::belongs_to("author", Post::user, |post| post.user.try_loaded().map(Some), Post::user_id)`.
     ///
     /// `PATCH /type/{id}/relationships/{name}` sets the column to the related id, or to `NULL`
-    /// for `null` when the column is an `Option`. The linkage is written from the column when
-    /// the relation isn't loaded. [`to_one!`](crate::to_one) with `foreign_key = ..` builds it.
+    /// for `null` when the column is an `Option`, through the model's update: on the connection
+    /// the model was read from, with `updated_at` and the model's update hooks and events. The
+    /// linkage is read from the column when the relation isn't loaded, so the relation must
+    /// refer to the related key: for a `#[belongs_to(owner_key = ..)]` relation use
+    /// [`belongs_to_owner_key`](Self::belongs_to_owner_key). [`to_one!`](crate::to_one) with
+    /// `foreign_key = ..` builds it.
     pub fn belongs_to<F, R, T>(
         name: impl Into<String>,
         relation: F,
@@ -83,13 +91,51 @@ impl<M: Resource> Relationship<M> {
     where
         F: Relation<M, Related = R> + IntoEager<M>,
         R: Resource,
-        T: Serialize + DeserializeOwned + IntoExpr + Send + Sync + 'static,
+        T: Serialize + DeserializeOwned + IntoExpr + Clone + Send + Sync + 'static,
     {
         Self::new(
             name,
             relation,
             Loaded::One(loaded),
-            Some(Box::new(BelongsToWriter { foreign_key })),
+            Some(Box::new(BelongsToWriter {
+                foreign_key,
+                owner_key: R::META.key,
+                owner_is_key: true,
+            })),
+        )
+    }
+
+    /// A writable to-one relationship through a `#[belongs_to(owner_key = ..)]` relation, whose
+    /// foreign key `foreign_key` of this model holds the column `owner_key` of the related
+    /// model, such as
+    /// `Relationship::belongs_to_owner_key("author", Post::user, |post| post.user.try_loaded().map(Some), Post::user_code, User::code)`.
+    ///
+    /// Writes like [`belongs_to`](Self::belongs_to), with the related row's `owner_key` value.
+    /// The linkage is written only when the relation is loaded, since the column doesn't hold
+    /// the related id. [`to_one!`](crate::to_one) with `foreign_key = .., owner_key = ..` builds
+    /// it.
+    pub fn belongs_to_owner_key<F, R, T, U>(
+        name: impl Into<String>,
+        relation: F,
+        loaded: LoadedOne<M, R>,
+        foreign_key: Column<M, T>,
+        owner_key: Column<R, U>,
+    ) -> Self
+    where
+        F: Relation<M, Related = R> + IntoEager<M>,
+        R: Resource,
+        T: Serialize + DeserializeOwned + IntoExpr + Clone + Send + Sync + 'static,
+        U: Serialize + Send + Sync + 'static,
+    {
+        Self::new(
+            name,
+            relation,
+            Loaded::One(loaded),
+            Some(Box::new(BelongsToWriter {
+                foreign_key,
+                owner_key,
+                owner_is_key: false,
+            })),
         )
     }
 
@@ -107,10 +153,14 @@ impl<M: Resource> Relationship<M> {
     /// the column `foreign_key` of the related model, such as
     /// `Relationship::has_many("comments", Post::comments, |post| post.comments.try_loaded(), Comment::post_id)`.
     ///
-    /// Replacing or attaching sets the column of the related rows to this resource's id;
+    /// The rows the relationship holds are the relation's own query (its foreign key and
+    /// `filter`, on the connection the model was read from) as the related type's
+    /// [`Resource::scope`] sees it; replacing one that holds rows the scope hides answers
+    /// `403`, since it can't be complete. Replacing or attaching sets the column of the related rows
+    /// to this resource's key, so the relation must refer to the parent's key (no `local_key`);
     /// replacing or detaching sets the column of the rows it removes to `NULL`, which needs an
-    /// `Option` column (otherwise removing answers `403`). [`to_many!`](crate::to_many) with
-    /// `foreign_key = ..` builds it.
+    /// `Option` column (otherwise removing answers `403`). These are mass updates: they run no
+    /// model hooks or events. [`to_many!`](crate::to_many) with `foreign_key = ..` builds it.
     pub fn has_many<F, R, T>(
         name: impl Into<String>,
         relation: F,
@@ -118,7 +168,7 @@ impl<M: Resource> Relationship<M> {
         foreign_key: Column<R, T>,
     ) -> Self
     where
-        F: Relation<M, Related = R> + IntoEager<M>,
+        F: Relation<M, Related = R> + IntoEager<M> + Fn(&M) -> Builder<R>,
         R: Resource,
         T: DeserializeOwned + IntoExpr + ComparableTo<T> + Send + Sync + 'static,
     {
@@ -126,14 +176,20 @@ impl<M: Resource> Relationship<M> {
             name,
             relation,
             Loaded::Many(loaded),
-            Some(Box::new(HasManyWriter { foreign_key })),
+            Some(Box::new(HasManyWriter {
+                relation,
+                foreign_key,
+            })),
         )
     }
 
     /// A writable to-many relationship through a `#[belongs_to_many]` relation, whose writes go
-    /// to the join table through the relation's `sync`, `attach` and `detach`, such as
+    /// to the join table through the relation's `attach` and `detach`, such as
     /// `Relationship::belongs_to_many("tags", Post::tags, |post| post.tags.try_loaded())`.
-    /// [`belongs_to_many!`](crate::belongs_to_many) builds it.
+    ///
+    /// Replacing a relationship that holds resources the related type's [`Resource::scope`]
+    /// hides answers `403`, since it can't be complete. The join rows are written without model
+    /// hooks or events. [`belongs_to_many!`](crate::belongs_to_many) builds it.
     pub fn belongs_to_many<F, R, W>(
         name: impl Into<String>,
         relation: F,
@@ -233,8 +289,15 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     fn describe(&self, types: &mut BTreeMap<&'static str, BTreeSet<String>>);
 
     /// The ids among `ids` that name no related resource: an id that isn't a valid key of the
-    /// related model, or whose row doesn't exist. One query.
-    fn missing<'a>(&'a self, ids: Vec<String>) -> BoxFuture<'a, laravel::Result<Vec<String>>>;
+    /// related model, or whose row doesn't exist or, with a `scope` request, is outside the
+    /// related type's [`Resource::scope`]. The rows are looked up on the connection the
+    /// relation of `parent` queries. One query.
+    fn missing<'a>(
+        &'a self,
+        ids: Vec<String>,
+        scope: Option<&'a Request>,
+        parent: Option<&'a M>,
+    ) -> BoxFuture<'a, laravel::Result<Vec<String>>>;
 
     /// The input value of a related id from a request document: the related model's key, so
     /// `"1"` reads as `1` for an integer key, or the id as sent when it isn't a valid key.
@@ -250,14 +313,19 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     /// Whether the relationship declares how to write it.
     fn writable(&self) -> bool;
 
-    /// Write the relationship of `parent` to the related resources named by `ids`, which exist.
-    /// `Ok(Err(detail))` refuses the write before it changes anything.
+    /// Write the relationship of `parent` to the related resources named by `ids`, which exist
+    /// and the request can see. `Ok(Err(detail))` refuses the write before it changes anything.
     fn write<'a>(
         &'a self,
-        parent: &'a M,
+        parent: &'a mut M,
+        request: &'a Request,
         mode: Mode,
         ids: Vec<String>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>>;
+
+    /// The connections a write of `parent`'s relationship runs on, without repeats: the one
+    /// `parent` was read from and the one its relation queries (`None` for the default one).
+    fn connections(&self, parent: &M) -> Vec<Option<String>>;
 }
 
 /// How a relationship route writes the related resources it receives.
@@ -307,7 +375,7 @@ where
     }
 
     fn linkage(&self, model: &M) -> Option<Value> {
-        let identify = |related: &R| identifier(R::TYPE, &R::META.key.get(related).to_string());
+        let identify = |related: &R| identifier(R::TYPE, &key_of(related).to_string());
         match &self.loaded {
             Loaded::One(read) => read(model).map(|related| related.map_or(Value::Null, identify)),
             Loaded::Many(read) => {
@@ -336,7 +404,7 @@ where
             let mut related: Vec<R> = Vec::new();
             for parent in parents {
                 for model in self.related_of(parent).into_iter().flatten() {
-                    if seen.insert(R::META.key.get(model).clone()) {
+                    if seen.insert(key_of(model).clone()) {
                         related.push(model.clone());
                     }
                 }
@@ -396,7 +464,12 @@ where
         Context::for_request::<R>(parameters, base_url)
     }
 
-    fn missing<'a>(&'a self, ids: Vec<String>) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
+    fn missing<'a>(
+        &'a self,
+        ids: Vec<String>,
+        scope: Option<&'a Request>,
+        parent: Option<&'a M>,
+    ) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
         Box::pin(async move {
             let keys: Vec<R::Key> = ids
                 .iter()
@@ -405,12 +478,17 @@ where
             let found: HashSet<String> = if keys.is_empty() {
                 HashSet::new()
             } else {
-                crate::schema::base_query::<R>()
+                let query = query_on::<R>(related_connection::<M, R>(parent));
+                let query = match scope {
+                    Some(request) => R::scope(request, query)?,
+                    None => query,
+                };
+                query
                     .filter(R::META.key.is_in(keys))
                     .get()
                     .await?
                     .iter()
-                    .map(|model| R::META.key.get(model).to_string())
+                    .map(|model| key_of(model).to_string())
                     .collect()
             };
             Ok(ids
@@ -436,7 +514,8 @@ where
 
     fn write<'a>(
         &'a self,
-        parent: &'a M,
+        parent: &'a mut M,
+        request: &'a Request,
         mode: Mode,
         ids: Vec<String>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>> {
@@ -449,18 +528,29 @@ where
             .filter_map(|id| crate::schema::parse_key::<R>(id))
             .filter(|key| seen.insert(key.clone()))
             .collect();
-        writer.write(parent, mode, keys)
+        writer.write(parent, request, mode, keys)
+    }
+
+    fn connections(&self, parent: &M) -> Vec<Option<String>> {
+        let parent_connection = connection_of(parent).map(str::to_owned);
+        let related = related_connection::<M, R>(Some(parent)).map(str::to_owned);
+        let mut connections = vec![parent_connection];
+        if !connections.contains(&related) {
+            connections.push(related);
+        }
+        connections
     }
 }
 
 /// Writes one relationship: the join rows of a `#[belongs_to_many]` relation, or a foreign key
 /// column of the parent or of the related rows.
 trait Writer<M: Model, R: Model>: Send + Sync {
-    /// Write `keys`, distinct keys of existing related rows. `Ok(Err(detail))` refuses before
-    /// any write.
+    /// Write `keys`, distinct keys of existing related rows the request can see.
+    /// `Ok(Err(detail))` refuses before any write.
     fn write<'a>(
         &'a self,
-        parent: &'a M,
+        parent: &'a mut M,
+        request: &'a Request,
         mode: Mode,
         keys: Vec<R::Key>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>>;
@@ -472,34 +562,67 @@ trait Writer<M: Model, R: Model>: Send + Sync {
     }
 }
 
-/// Convert a key into a foreign key column's type through their JSON form, so an `i64` key
-/// fills an `i64` or `Option<i64>` column. `None` for `NULL` when the column isn't an `Option`.
-fn column_value<K: Serialize, T: DeserializeOwned>(key: Option<&K>) -> laravel::Result<Option<T>> {
-    let value = match key {
-        Some(key) => serde_json::to_value(key).map_err(laravel::Error::from)?,
+/// Convert a value into a column's type through their JSON form, so an `i64` key fills an
+/// `i64` or `Option<i64>` column. `None` for `NULL` when the column isn't an `Option`.
+fn column_value<K: Serialize, T: DeserializeOwned>(
+    value: Option<&K>,
+) -> laravel::Result<Option<T>> {
+    let json = match value {
+        Some(value) => serde_json::to_value(value).map_err(laravel::Error::from)?,
         None => Value::Null,
     };
-    match serde_json::from_value(value) {
+    match serde_json::from_value(json) {
         Ok(value) => Ok(Some(value)),
-        Err(_) if key.is_none() => Ok(None),
+        Err(_) if value.is_none() => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
-/// A `#[belongs_to]` relation, written through the parent's foreign key column.
-struct BelongsToWriter<M, T> {
+/// A `#[belongs_to]` relation, written through the parent's foreign key column, which holds
+/// the related row's `owner_key`.
+struct BelongsToWriter<M, R, T, U> {
     foreign_key: Column<M, T>,
+    owner_key: Column<R, U>,
+    /// Whether `owner_key` is the related key, so the column holds the related id.
+    owner_is_key: bool,
 }
 
-impl<M, R, T> Writer<M, R> for BelongsToWriter<M, T>
+impl<M, R, T, U> BelongsToWriter<M, R, T, U>
+where
+    R: Resource,
+    T: DeserializeOwned,
+    U: Serialize,
+{
+    /// The foreign key's value for the related row `key`, which exists and the request can
+    /// see: the key itself, or the row's owner key.
+    async fn value(&self, parent: &M, key: &R::Key, request: &Request) -> laravel::Result<Option<T>>
+    where
+        M: Model,
+    {
+        if self.owner_is_key {
+            return column_value(Some(key));
+        }
+        let query = query_on::<R>(related_connection::<M, R>(Some(parent)));
+        let related = R::scope(request, query)?
+            .filter(R::META.key.eq(key.clone()))
+            .first()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("a checked related row disappeared"))?;
+        column_value(Some(column_of(&related, self.owner_key)))
+    }
+}
+
+impl<M, R, T, U> Writer<M, R> for BelongsToWriter<M, R, T, U>
 where
     M: Resource,
     R: Resource,
-    T: Serialize + DeserializeOwned + IntoExpr + Send + Sync + 'static,
+    T: Serialize + DeserializeOwned + IntoExpr + Clone + Send + Sync + 'static,
+    U: Serialize + Send + Sync + 'static,
 {
     fn write<'a>(
         &'a self,
-        parent: &'a M,
+        parent: &'a mut M,
+        request: &'a Request,
         mode: Mode,
         keys: Vec<R::Key>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>> {
@@ -507,49 +630,44 @@ where
             if mode != Mode::Replace {
                 return Ok(Err("A to-one relationship can only be replaced.".to_owned()));
             }
-            let Some(value) = column_value::<R::Key, T>(keys.first())? else {
+            let value = match keys.first() {
+                Some(key) => self.value(parent, key, request).await?,
+                None => column_value::<(), T>(None)?,
+            };
+            let Some(value) = value else {
                 return Ok(Err("The relationship cannot be cleared.".to_owned()));
             };
-            crate::schema::base_query::<M>()
-                .filter(M::META.key.eq(M::META.key.get(parent).clone()))
-                .update_values(Values::new().set(self.foreign_key.name(), value))
+            UpdateBuilder::new(parent)
+                .set(self.foreign_key, value)
                 .await?;
             Ok(Ok(()))
         })
     }
 
     fn linkage(&self, model: &M) -> Option<Value> {
-        Some(match foreign_key_of(model, self.foreign_key) {
-            Value::Null => Value::Null,
-            Value::String(id) => identifier(R::TYPE, &id),
-            id => identifier(R::TYPE, &id.to_string()),
-        })
+        if !self.owner_is_key {
+            return None;
+        }
+        Some(
+            match serde_json::to_value(column_of(model, self.foreign_key)).unwrap_or(Value::Null) {
+                Value::Null => Value::Null,
+                Value::String(id) => identifier(R::TYPE, &id),
+                id => identifier(R::TYPE, &id.to_string()),
+            },
+        )
     }
-}
-
-/// The JSON form of a model's foreign key column. `Column::get` is hidden in laravel-rust 0.2,
-/// but it is the only way to read a column of a model generically: no public API exposes a
-/// relation's foreign key or a column's value (AGENTS.md, rule 8).
-fn foreign_key_of<M, T: Serialize>(model: &M, column: Column<M, T>) -> Value {
-    serde_json::to_value(column.get(model)).unwrap_or(Value::Null)
 }
 
 /// A `#[has_many]` relation, written through the related rows' foreign key column.
-struct HasManyWriter<R, T> {
+struct HasManyWriter<F, R, T> {
+    relation: F,
     foreign_key: Column<R, T>,
 }
 
-impl<R: Model, T> HasManyWriter<R, T>
+impl<F, R: Resource, T> HasManyWriter<F, R, T>
 where
     T: DeserializeOwned + IntoExpr + ComparableTo<T> + Send + Sync + 'static,
 {
-    /// The related rows that belong to `parent`.
-    fn owned<M: Model>(&self, parent: &M) -> laravel::Result<Builder<R>> {
-        let owner: Option<T> = column_value(Some(M::META.key.get(parent)))?;
-        let owner = owner.ok_or_else(|| laravel::Error::msg("a key never converts to NULL"))?;
-        Ok(crate::schema::base_query::<R>().filter(self.foreign_key.eq(owner)))
-    }
-
     /// Set the foreign key of the rows of `query` to `NULL`, or refuse when the column can't be
     /// `NULL` and the query matches a row.
     async fn release(&self, query: Builder<R>) -> laravel::Result<Result<(), String>> {
@@ -569,20 +687,32 @@ where
     }
 }
 
-impl<M, R, T> Writer<M, R> for HasManyWriter<R, T>
+impl<M, R, F, T> Writer<M, R> for HasManyWriter<F, R, T>
 where
     M: Resource,
     R: Resource,
+    F: Fn(&M) -> Builder<R> + Send + Sync,
     T: DeserializeOwned + IntoExpr + ComparableTo<T> + Send + Sync + 'static,
 {
     fn write<'a>(
         &'a self,
-        parent: &'a M,
+        parent: &'a mut M,
+        request: &'a Request,
         mode: Mode,
         keys: Vec<R::Key>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>> {
         Box::pin(async move {
-            let owned = self.owned(parent)?;
+            if mode == Mode::Replace
+                && hides_links(
+                    (self.relation)(parent),
+                    R::scope(request, (self.relation)(parent))?,
+                )
+                .await?
+            {
+                return Ok(Err(INCOMPLETE_REPLACE.to_owned()));
+            }
+            // The relation's own rows (foreign key, filter, connection) that the request sees.
+            let owned = R::scope(request, (self.relation)(parent))?;
             if mode != Mode::Attach {
                 let removed = match (mode, keys.is_empty()) {
                     (Mode::Replace, true) => owned,
@@ -595,10 +725,11 @@ where
                 }
             }
             if mode != Mode::Detach && !keys.is_empty() {
-                let owner: Option<T> = column_value(Some(M::META.key.get(parent)))?;
+                let owner: Option<T> = column_value(Some(key_of(&*parent)))?;
                 let owner =
                     owner.ok_or_else(|| laravel::Error::msg("a key never converts to NULL"))?;
-                crate::schema::base_query::<R>()
+                let query = query_on::<R>(related_connection::<M, R>(Some(&*parent)));
+                R::scope(request, query)?
                     .filter(R::META.key.is_in(keys))
                     .update_values(Values::new().set(self.foreign_key.name(), owner))
                     .await?;
@@ -612,9 +743,6 @@ where
 /// relation's generated method returns, such as `post.tags()`.
 #[doc(hidden)]
 pub trait SyncRelation<R: Model>: Send + 'static {
-    /// Link exactly `keys`.
-    fn sync_keys(&self, keys: Vec<R::Key>) -> BoxFuture<'static, laravel::Result<()>>;
-
     /// Link `keys`, none of which is linked yet.
     fn attach_keys(&self, keys: Vec<R::Key>) -> BoxFuture<'static, laravel::Result<()>>;
 
@@ -632,11 +760,6 @@ impl<P: Model, R: Model, J: laravel::model::JoinItem<R>> SyncRelation<R> for Man
 where
     R::Key: IntoKeys<R, J::Values>,
 {
-    fn sync_keys(&self, keys: Vec<R::Key>) -> BoxFuture<'static, laravel::Result<()>> {
-        let sync = self.sync(keys);
-        Box::pin(async move { sync.await.map(drop) })
-    }
-
     fn attach_keys(&self, keys: Vec<R::Key>) -> BoxFuture<'static, laravel::Result<()>> {
         Box::pin(self.attach(keys))
     }
@@ -656,6 +779,27 @@ struct ManyToManyWriter<F> {
     relation: F,
 }
 
+/// Why a replace of a to-many relationship that holds resources the request can't see is
+/// refused: JSON:API 1.0 §Updating To-Many Relationships allows only a complete replacement.
+const INCOMPLETE_REPLACE: &str =
+    "The relationship holds resources this request can't see, so it can't be completely replaced.";
+
+/// Whether the relation's query `all` returns rows that `visible`, the same query through the
+/// related scope, leaves out.
+async fn hides_links<R: Model>(all: Builder<R>, visible: Builder<R>) -> laravel::Result<bool> {
+    Ok(keys_in(all).await?.len() > keys_in(visible).await?.len())
+}
+
+/// The keys of the models `query` returns, as text.
+async fn keys_in<R: Model>(query: Builder<R>) -> laravel::Result<HashSet<String>> {
+    Ok(query
+        .get()
+        .await?
+        .iter()
+        .map(|model| key_of(model).to_string())
+        .collect())
+}
+
 impl<M, R, F, W> Writer<M, R> for ManyToManyWriter<F>
 where
     M: Resource,
@@ -665,35 +809,45 @@ where
 {
     fn write<'a>(
         &'a self,
-        parent: &'a M,
+        parent: &'a mut M,
+        request: &'a Request,
         mode: Mode,
         keys: Vec<R::Key>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>> {
         let relation = (self.relation)(parent);
         Box::pin(async move {
-            match mode {
-                Mode::Replace => relation.sync_keys(keys).await?,
-                Mode::Detach if keys.is_empty() => {}
-                Mode::Detach => relation.detach_keys(keys).await?,
-                Mode::Attach if keys.is_empty() => {}
-                Mode::Attach => {
-                    // A resource already in the relationship is not added again (JSON:API 1.0).
-                    let linked: HashSet<String> = relation
-                        .linked()
-                        .filter(R::META.key.is_in(keys.clone()))
-                        .get()
-                        .await?
-                        .iter()
-                        .map(|model| R::META.key.get(model).to_string())
-                        .collect();
-                    let new: Vec<R::Key> = keys
-                        .into_iter()
-                        .filter(|key| !linked.contains(&key.to_string()))
-                        .collect();
-                    if !new.is_empty() {
-                        relation.attach_keys(new).await?;
-                    }
+            if mode == Mode::Detach {
+                if !keys.is_empty() {
+                    relation.detach_keys(keys).await?;
                 }
+                return Ok(Ok(()));
+            }
+            if mode == Mode::Replace {
+                let visible = keys_in(R::scope(request, relation.linked())?).await?;
+                if keys_in(relation.linked()).await?.len() > visible.len() {
+                    return Ok(Err(INCOMPLETE_REPLACE.to_owned()));
+                }
+                let wanted: HashSet<String> = keys.iter().map(ToString::to_string).collect();
+                let removed: Vec<R::Key> = visible
+                    .iter()
+                    .filter(|key| !wanted.contains(*key))
+                    .filter_map(|key| crate::schema::parse_key::<R>(key))
+                    .collect();
+                if !removed.is_empty() {
+                    relation.detach_keys(removed).await?;
+                }
+            }
+            if keys.is_empty() {
+                return Ok(Ok(()));
+            }
+            // A resource already in the relationship is not added again (JSON:API 1.0).
+            let linked = keys_in(relation.linked().filter(R::META.key.is_in(keys.clone()))).await?;
+            let new: Vec<R::Key> = keys
+                .into_iter()
+                .filter(|key| !linked.contains(&key.to_string()))
+                .collect();
+            if !new.is_empty() {
+                relation.attach_keys(new).await?;
             }
             Ok(Ok(()))
         })
@@ -732,7 +886,8 @@ pub fn __one<R, T: OneValue<R>>(loaded: Option<&T>) -> Option<Option<&R>> {
 ///
 /// `to_one!("author", Post::user, foreign_key = Post::user_id)` declares the foreign key of a
 /// `#[belongs_to]` relation, which makes the relationship writable and its linkage known without
-/// loading the relation ([`Relationship::belongs_to`]).
+/// loading the relation ([`Relationship::belongs_to`]). Add `owner_key = User::code` for a
+/// `#[belongs_to(owner_key = ..)]` relation ([`Relationship::belongs_to_owner_key`]).
 #[macro_export]
 macro_rules! to_one {
     ($name:expr, $model:ident :: $field:ident) => {
@@ -746,6 +901,20 @@ macro_rules! to_one {
             $model::$field,
             |model: &$model| $crate::__one(model.$field.try_loaded()),
             $owner::$column,
+        )
+    };
+    (
+        $name:expr,
+        $model:ident :: $field:ident,
+        foreign_key = $owner:ident :: $column:ident,
+        owner_key = $related:ident :: $key:ident
+    ) => {
+        $crate::Relationship::belongs_to_owner_key(
+            $name,
+            $model::$field,
+            |model: &$model| $crate::__one(model.$field.try_loaded()),
+            $owner::$column,
+            $related::$key,
         )
     };
 }

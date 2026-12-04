@@ -7,7 +7,10 @@ use crate::negotiation;
 use crate::query::IncludeTree;
 use crate::query::QueryParameters;
 use crate::relationship::{BoxFuture, Mode, Relationship};
-use crate::schema::{Action, Context, Naming, Resource, Schema, base_query, parse_key, schema};
+use crate::schema::{
+    Action, Context, Naming, Resource, Schema, base_query, connection_of, key_of, parse_key,
+    query_on, schema,
+};
 use laravel::axum::extract::Request as HttpRequest;
 use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
 use laravel::model::{CreateBuilder, Fill, UpdateBuilder};
@@ -15,7 +18,7 @@ use laravel::routing::{Params, Router};
 use laravel::validation::{InvalidInput, ValidatesRequest};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use std::{fmt, future::Future, marker::PhantomData, sync::Arc};
+use std::{collections::HashSet, fmt, future::Future, marker::PhantomData, sync::Arc};
 
 /// A JSON:API server: the URL path its resources live under, and its options.
 ///
@@ -342,7 +345,7 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     pub fn destroy(self) -> Self {
         self.destroy_with(|model: M| async move {
             base_query::<M>()
-                .filter(M::META.key.eq(M::META.key.get(&model).clone()))
+                .filter(M::META.key.eq(key_of(&model).clone()))
                 .delete()
                 .await?;
             Ok(())
@@ -378,9 +381,21 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// relationship with its foreign key (`to_one!(.., foreign_key = ..)`), a `#[has_many]` one
     /// with the related model's foreign key (`to_many!(.., foreign_key = ..)`) and a
     /// `#[belongs_to_many]` one ([`belongs_to_many!`](crate::belongs_to_many)). Any other
-    /// answers `403`, and so do `POST` and `DELETE` on a to-one relationship. `PATCH` answers
-    /// `200` with the new linkage, `POST` and `DELETE` answer `204`. Each write runs in a
-    /// database transaction.
+    /// answers `403`, and so do `POST` and `DELETE` on a to-one relationship, and a `PATCH` of a
+    /// to-many relationship that holds resources the related type's [`Resource::scope`] hides
+    /// (it can't be completely replaced). The related resources must exist and be visible
+    /// through that scope (`404`), except that `DELETE` ignores the ones that no longer exist.
+    ///
+    /// `PATCH` answers `204` when the relationship ends up holding exactly the requested
+    /// resources, and `200` with the new linkage otherwise; `POST` and `DELETE` answer `204`.
+    /// A `#[belongs_to]` write goes through the model's update (hooks, events, `updated_at`),
+    /// a `#[has_many]` write is a mass update of the related rows (no hooks or events), and a
+    /// `#[belongs_to_many]` write goes through the relation's `attach` and `detach`.
+    ///
+    /// Each write runs in a database transaction on the connection the resource was read from
+    /// (the one its model declares, or one its [`Resource::scope`] picks) and on the one its
+    /// relation queries the related model on. A connection the related type's
+    /// [`Resource::scope`] picks at runtime is not covered.
     #[allow(clippy::return_self_not_must_use)]
     pub fn update_relationships(self) -> Self {
         let uri = format!("/{}/{{id}}/relationships/{{relationship}}", M::TYPE);
@@ -665,9 +680,7 @@ async fn check_document<M: Resource>(
     request: &Request,
     id: Option<&str>,
 ) -> Result<(), JsonApiError> {
-    let document: Value = request
-        .json()
-        .map_err(|_| JsonApiError::bad_document("/", "The request body must be a JSON object."))?;
+    let document = request_document(request)?;
     let data = document
         .get("data")
         .and_then(Value::as_object)
@@ -736,7 +749,7 @@ async fn check_document<M: Resource>(
         }
     }
     if let Some(Value::Object(relationships)) = data.get("relationships") {
-        check_relationships::<M>(relationships).await?;
+        check_relationships::<M>(relationships, request).await?;
     }
     Ok(())
 }
@@ -747,6 +760,7 @@ async fn check_document<M: Resource>(
 /// resources.
 async fn check_relationships<M: Resource>(
     relationships: &Map<String, Value>,
+    request: &Request,
 ) -> Result<(), JsonApiError> {
     let schema = schema::<M>();
     for (name, member) in relationships {
@@ -767,6 +781,9 @@ async fn check_relationships<M: Resource>(
             relationship,
             data,
             &format!("/data/relationships/{name}/data"),
+            request,
+            None,
+            true,
         )
         .await?;
     }
@@ -775,11 +792,16 @@ async fn check_relationships<M: Resource>(
 
 /// Check the resource linkage `data` of `relationship`, found at `pointer`: one resource
 /// identifier or null for a to-one relationship, a list for a to-many one, of the related type
-/// (`422`), naming existing resources (`404`). Returns their ids.
+/// (`422`), each naming a resource the request can see (`404`), looked up where the relation of
+/// `parent` queries. Unless `must_exist`, an id whose row doesn't exist at all is left out
+/// instead. Returns their ids.
 async fn check_linkage<M: Resource>(
     relationship: &Relationship<M>,
     data: &Value,
     pointer: &str,
+    request: &Request,
+    parent: Option<&M>,
+    must_exist: bool,
 ) -> Result<Vec<String>, JsonApiError> {
     let name = &relationship.name;
     let identifiers: Vec<(String, &Value)> = match (relationship.inner.is_many(), data) {
@@ -827,7 +849,25 @@ async fn check_linkage<M: Resource>(
         }
         ids.push(id.to_owned());
     }
-    let missing = relationship.inner.missing(ids.clone()).await?;
+    let missing = relationship
+        .inner
+        .missing(ids.clone(), Some(request), parent)
+        .await?;
+    // Removing a resource that is already gone succeeds (JSON:API 1.0 §Deleting from to-many); one
+    // the related scope hides is still a 404.
+    let (missing, absent) = if must_exist || missing.is_empty() {
+        (missing, Vec::new())
+    } else {
+        let absent = relationship
+            .inner
+            .missing(missing.clone(), None, parent)
+            .await?;
+        let hidden = missing
+            .into_iter()
+            .filter(|id| !absent.contains(id))
+            .collect();
+        (hidden, absent)
+    };
     if let Some(position) = ids.iter().position(|id| missing.contains(id)) {
         return Err(JsonApiError::from_errors(
             StatusCode::NOT_FOUND,
@@ -841,7 +881,7 @@ async fn check_linkage<M: Resource>(
             .pointer(identifiers[position].0.clone())],
         ));
     }
-    Ok(ids)
+    Ok(ids.into_iter().filter(|id| !absent.contains(id)).collect())
 }
 
 /// Replace the request's input with the document's attributes and relationship ids alone, as
@@ -976,7 +1016,7 @@ where
         "{}/{}/{}",
         Server::url(&request, 1),
         M::TYPE,
-        M::META.key.get(&model)
+        key_of(&model)
     );
     let document = single(model, &context, &tree).await?;
     Ok(
@@ -1038,7 +1078,7 @@ async fn relationship_document<M: Resource>(
         relationship.inner.linkage(&model).unwrap_or(Value::Null),
     );
     if let Some(base) = server.base_url(request, 4) {
-        let (name, id) = (&relationship.name, M::META.key.get(&model));
+        let (name, id) = (&relationship.name, key_of(&model));
         let url = format!("{base}/{}/{id}", M::TYPE);
         document.insert(
             "links".to_owned(),
@@ -1068,7 +1108,7 @@ async fn write_relationship<M: Resource>(
         ));
     }
     relationship.inner.related_context(&parameters, None)?;
-    let model = find::<M>(id, request).await?;
+    let mut model = find::<M>(id, request).await?;
     let action = match mode {
         Mode::Replace => Action::UpdateRelationship(&model, name),
         Mode::Attach => Action::AttachRelationship(&model, name),
@@ -1085,27 +1125,100 @@ async fn write_relationship<M: Resource>(
             "The {name} relationship is to-one: it can only be replaced."
         )));
     }
-    let document: Value = request
-        .json()
-        .map_err(|_| JsonApiError::bad_document("/", "The request body must be a JSON object."))?;
+    let document = request_document(request)?;
     let data = document.get("data").ok_or_else(|| {
-        JsonApiError::bad_document("/", "The request document must have a data member.")
+        JsonApiError::bad_document("", "The request document must have a data member.")
     })?;
-    let ids = check_linkage(relationship, data, "/data").await?;
-    let written =
-        laravel::db::transaction(async |_| relationship.inner.write(&model, mode, ids).await)
-            .await?;
+    let ids = check_linkage(
+        relationship,
+        data,
+        "/data",
+        request,
+        Some(&model),
+        mode != Mode::Detach,
+    )
+    .await?;
+    let requested: HashSet<String> = ids.iter().cloned().collect();
+    let connections = relationship.inner.connections(&model);
+    let write = async || {
+        relationship
+            .inner
+            .write(&mut model, request, mode, ids)
+            .await
+    };
+    let written = match connections.as_slice() {
+        [first] => {
+            connection(first.as_deref())?
+                .transaction(async |_| write().await)
+                .await?
+        }
+        [first, second] => {
+            let (first, second) = (
+                connection(first.as_deref())?,
+                connection(second.as_deref())?,
+            );
+            first
+                .transaction(async |_| second.transaction(async |_| write().await).await)
+                .await?
+        }
+        _ => {
+            unreachable!("a relationship joins two models, so it writes on one or two connections")
+        }
+    };
     written.map_err(forbidden)?;
     if mode != Mode::Replace {
         return Ok(JsonApiResponse::no_content());
     }
-    let model = base_query::<M>()
-        .filter(M::META.key.eq(M::META.key.get(&model).clone()))
+    // Read the row back on the connection it was written to, so the answer shows what was stored.
+    let model = query_on::<M>(connection_of(&model))
+        .filter(M::META.key.eq(key_of(&model).clone()))
         .first()
         .await?
         .ok_or_else(JsonApiError::not_found)?;
     let document = relationship_document(server, relationship, model, request).await?;
+    // JSON:API 1.0 §Responses: 204 when the relationship holds exactly what was requested.
+    if linkage_ids(document.get("data")) == requested {
+        return Ok(JsonApiResponse::no_content());
+    }
     Ok(JsonApiResponse::ok(Value::Object(document)))
+}
+
+/// The connection `name` names, or the default one for `None`.
+fn connection(name: Option<&str>) -> laravel::Result<laravel::db::AnyConnection> {
+    name.map_or_else(laravel::db::default_connection, laravel::db::connection)
+}
+
+/// The ids of a resource linkage: one identifier, a list of them, or null.
+fn linkage_ids(linkage: Option<&Value>) -> HashSet<String> {
+    let id = |identifier: &Value| {
+        identifier
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    match linkage {
+        Some(Value::Array(items)) => items.iter().filter_map(id).collect(),
+        Some(identifier @ Value::Object(_)) => id(identifier).into_iter().collect(),
+        _ => HashSet::new(),
+    }
+}
+
+/// The request body as a JSON:API document: a JSON object (`400` pointing at the whole document,
+/// `""`) that doesn't hold both `data` and `errors` (JSON:API 1.0 §Top Level).
+fn request_document(request: &Request) -> Result<Map<String, Value>, JsonApiError> {
+    let Ok(Value::Object(document)) = request.json::<Value>() else {
+        return Err(JsonApiError::bad_document(
+            "",
+            "The request body must be a JSON object.",
+        ));
+    };
+    if document.contains_key("data") && document.contains_key("errors") {
+        return Err(JsonApiError::bad_document(
+            "",
+            "The data and errors members must not coexist in the same document.",
+        ));
+    }
+    Ok(document)
 }
 
 fn forbidden(detail: String) -> JsonApiError {

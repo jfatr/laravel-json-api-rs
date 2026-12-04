@@ -419,7 +419,7 @@ impl<M: Resource> Schema<M> {
         model: &M,
         context: &Context,
     ) -> Result<ResourceObject, laravel::Error> {
-        let id = M::META.key.get(model).to_string();
+        let id = key_of(model).to_string();
         let self_url = context
             .base_url
             .as_ref()
@@ -728,6 +728,44 @@ fn parse<T: DeserializeOwned>(text: &str) -> Option<T> {
     serde_json::from_value(Value::String(text.to_owned()))
         .ok()
         .or_else(|| serde_json::from_str(text).ok())
+}
+
+/// The value of `column` in `model`. `Column::get` is hidden in laravel-rust 0.2, but no public
+/// API reads a model's column generically, which the resource id, the related ids and a
+/// declared foreign key need (AGENTS.md, rule 8). Every column read of the crate goes through
+/// this helper.
+pub(crate) fn column_of<M, T>(model: &M, column: laravel::model::Column<M, T>) -> &T {
+    column.get(model)
+}
+
+/// The key of `model`, through [`column_of`].
+pub(crate) fn key_of<M: Model>(model: &M) -> &M::Key {
+    column_of(model, M::META.key)
+}
+
+/// The connection `model` was read from, or the one its model declares when it doesn't know it
+/// (a model a cache deserialized), as the framework's own `__is` reads it; `None` for the default
+/// connection. `Model::__connection` is hidden in laravel-rust 0.2, but no public API tells which
+/// connection a found model came from, which a relationship write needs to check and write on
+/// the database the model and its relations live in (AGENTS.md, rule 8). It is called here only.
+pub(crate) fn connection_of<M: Model>(model: &M) -> Option<&str> {
+    model.__connection().name().or(M::META.connection)
+}
+
+/// The connection the queries of `R` related to `parent` run on: the one `R` declares, else the
+/// one `parent` was read from, as the framework moves a relation's query.
+pub(crate) fn related_connection<M: Model, R: Model>(parent: Option<&M>) -> Option<&str> {
+    R::META
+        .connection
+        .or_else(|| parent.and_then(connection_of))
+}
+
+/// [`base_query`] on the connection `name`, or on the model's own when `None`.
+pub(crate) fn query_on<M: Model>(name: Option<&str>) -> Builder<M> {
+    match name {
+        Some(name) => base_query::<M>().connection(name),
+        None => base_query::<M>(),
+    }
 }
 
 /// The query that every lookup of `M` starts from: what `M::query()` returns. `#[model]`
