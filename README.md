@@ -10,12 +10,12 @@ writes and error objects with `source.pointer`.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.1", features = ["database-sqlite"] }
-laravel-json-api = "0.1"
+laravel = { package = "laravel-rust", version = "0.2", features = ["database-sqlite"] }
+laravel-json-api = "0.2"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.1.1 or later. The dependency on laravel-rust is a caret
-requirement, so it combines with any 0.1.x application from 0.1.1 on.
+Requires Rust 1.99 and laravel-rust 0.2. The dependency on laravel-rust is a caret
+requirement, so it combines with any 0.2.x application.
 
 ## Example
 

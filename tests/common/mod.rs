@@ -129,9 +129,7 @@ pub struct UpdatePost {
     pub body: Sometimes<Option<String>>,
 }
 
-pub fn migrations() -> db::Migrations {
-    db::migrations!("tests/migrations")
-}
+db::migrations!(pub fn migrations = "tests/migrations");
 
 pub fn app() -> Application {
     app_with(Server::new("/api/v1"))
