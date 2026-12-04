@@ -266,7 +266,8 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 - **Cursor pagination** (`CursorPagination`, as upstream's) pages with the framework's
   `cursor_paginate`: one query per page, no offset. The index orders by the requested (or
   default) sort and then by the key, descending unless `.ascending()` (`.without_key_sort()` drops
-  it), so each sorted column must never be `NULL`. Cursors are opaque, as upstream: `page[after]`
+  it), so each sorted column must never be `NULL`, and a `Sort::custom` must order by columns, not
+  expressions (the framework's cursor needs each row's value). Cursors are opaque, as upstream: `page[after]`
   takes the cursor of the `next` link and `page[before]` that of the `prev` link. `meta.page` holds
   `perPage`, `from`, `to`, `hasMore` and, with `.with_total()` or `.with_total_on_first_page()`,
   `total`; `links` hold `first`, `prev` and `next`, never `last`. `.with_after_key(..)`,

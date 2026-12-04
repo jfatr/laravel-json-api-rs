@@ -378,8 +378,9 @@ const CURSOR: GeneralPurpose = GeneralPurpose::new(
 /// cursor must be a `400` naming its parameter (JSON:API 1.0), so this reads the framework's
 /// cursor format (URL-safe base64 of a JSON object of column values and `_pointsToNextItems`)
 /// as far as needed to reject what it would ignore: anything but such an object, a direction
-/// that doesn't match the parameter, and values it can't bind (`null`, lists). The routes then
-/// compare the columns with those of the cursors the page returns.
+/// that doesn't match the parameter, and values it can't bind (`null`, lists, a typed value that
+/// doesn't parse as its type). The routes then compare the columns with those of the cursors the
+/// page returns.
 pub(crate) fn decode_cursor(text: &str) -> Option<(BTreeSet<String>, bool)> {
     let json = CURSOR.decode(text).ok()?;
     let Value::Object(mut object) = serde_json::from_slice(&json).ok()? else {
@@ -392,22 +393,7 @@ pub(crate) fn decode_cursor(text: &str) -> Option<(BTreeSet<String>, bool)> {
     for (column, value) in object {
         let bindable = match &value {
             Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
-            Value::Object(tagged) => {
-                tagged.len() == 1
-                    && tagged.iter().all(|(tag, value)| {
-                        value.is_string()
-                            && matches!(
-                                tag.as_str(),
-                                "date"
-                                    | "time"
-                                    | "datetime"
-                                    | "timestamp"
-                                    | "decimal"
-                                    | "uuid"
-                                    | "ulid"
-                            )
-                    })
-            }
+            Value::Object(tagged) => tagged.len() == 1 && tagged.iter().all(parses_as_tagged),
             Value::Null | Value::Array(_) => false,
         };
         if !bindable {
@@ -416,4 +402,63 @@ pub(crate) fn decode_cursor(text: &str) -> Option<(BTreeSet<String>, bool)> {
         columns.insert(column);
     }
     Some((columns, points_to_next))
+}
+
+/// Whether a typed cursor value, such as `{"timestamp": "2026-11-04T02:41:00Z"}`, names a type
+/// the framework writes and parses as that type, as the framework parses it to bind it.
+fn parses_as_tagged((tag, value): (&String, &Value)) -> bool {
+    use laravel::time::civil;
+    let Some(text) = value.as_str() else {
+        return false;
+    };
+    match tag.as_str() {
+        "date" => text.parse::<civil::Date>().is_ok(),
+        "time" => text.parse::<civil::Time>().is_ok(),
+        "datetime" => text.parse::<civil::DateTime>().is_ok(),
+        "timestamp" => text.parse::<laravel::time::Timestamp>().is_ok(),
+        "decimal" => text.parse::<laravel::numeric::Decimal>().is_ok(),
+        "uuid" => text.parse::<laravel::str::Uuid>().is_ok(),
+        "ulid" => text.parse::<laravel::str::Ulid>().is_ok(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(json: &str) -> String {
+        CURSOR.encode(json)
+    }
+
+    #[test]
+    fn a_framework_cursor_decodes_to_its_columns_and_direction() {
+        let text = encode(
+            r#"{"created_at":{"timestamp":"2026-11-04T02:41:00Z"},"id":42,"slug":"a","_pointsToNextItems":false}"#,
+        );
+        let (columns, points_to_next) = decode_cursor(&text).expect("a cursor");
+        assert_eq!(
+            columns.into_iter().collect::<Vec<_>>(),
+            ["created_at", "id", "slug"]
+        );
+        assert!(!points_to_next);
+    }
+
+    #[test]
+    fn text_the_framework_would_ignore_is_no_cursor() {
+        for json in [
+            r#"{"id":1}"#,
+            r#"[]"#,
+            r#"{"_pointsToNextItems":"yes"}"#,
+            r#"{"id":null,"_pointsToNextItems":true}"#,
+            r#"{"id":[1],"_pointsToNextItems":true}"#,
+            r#"{"at":{"timestamp":"yesterday"},"_pointsToNextItems":true}"#,
+            r#"{"at":{"colour":"red"},"_pointsToNextItems":true}"#,
+            r#"{"at":{"date":"2026-01-01","time":"10:00"},"_pointsToNextItems":true}"#,
+        ] {
+            assert_eq!(decode_cursor(&encode(json)), None, "{json}");
+        }
+        assert_eq!(decode_cursor("not a cursor"), None);
+        assert_eq!(decode_cursor(""), None);
+    }
 }
