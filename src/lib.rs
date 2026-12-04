@@ -18,7 +18,7 @@ pub use document::{
 };
 pub use error::{ErrorObject, ErrorSource, JsonApiError};
 pub use filter::Filter;
-pub use pagination::PagePagination;
+pub use pagination::{CursorPagination, PagePagination, Pagination};
 pub use provider::{JsonApiServiceProvider, service_provider};
 pub use query::{IncludeTree, QueryParameters, SortField};
 #[doc(hidden)]

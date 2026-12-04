@@ -5,7 +5,7 @@ inspired by `laravel-json-api/laravel` and a fork of it.
 
 You describe each `#[model]` as a resource type with a schema; the library registers the resource
 routes on the framework's router and answers them with JSON:API documents: compound documents with
-`included`, sparse fieldsets, filters, sorts, page-based pagination, relationship routes, validated
+`included`, sparse fieldsets, filters, sorts, page and cursor pagination, relationship routes, validated
 writes and error objects with `source.pointer`.
 
 ```toml
@@ -67,6 +67,7 @@ impl Resource for Post {
             .sortable(["title", "viewCount"])
             .default_sort("-id")
             .paginate(PagePagination::new(15).max_size(100))
+            // or by cursor: .paginate(laravel_json_api::CursorPagination::new(15).max_limit(100))
             .max_depth(2)
     }
 
@@ -139,7 +140,7 @@ That registers, under `/api/v1`:
 
 | Route | Action |
 | --- | --- |
-| `GET /posts` | index: `include`, `fields[type]`, `sort`, `filter[..]`, `page[number]`, `page[size]` |
+| `GET /posts` | index: `include`, `fields[type]`, `sort`, `filter[..]`, `page[number]` and `page[size]` (or `page[after]`, `page[before]` and `page[limit]` with cursor pagination) |
 | `GET /posts/{id}` | show, with `include` and `fields` |
 | `GET /posts/{id}/{relationship}` | the related resources, with `include` and `fields` |
 | `GET /posts/{id}/relationships/{relationship}` | the relationship's linkage |
@@ -262,6 +263,19 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   otherwise. Like `update` and `destroy`, and the PHP package, the write locks no rows: an
   application that changes keys concurrently locks them itself. A resource without
   `update_relationships` answers `405` on these routes.
+- **Cursor pagination** (`CursorPagination`, as upstream's) pages with the framework's
+  `cursor_paginate`: one query per page, no offset. The index orders by the requested (or
+  default) sort and then by the key, descending unless `.ascending()` (`.without_key_sort()` drops
+  it), so each sorted column must never be `NULL`. Cursors are opaque, as upstream: `page[after]`
+  takes the cursor of the `next` link and `page[before]` that of the `prev` link. `meta.page` holds
+  `perPage`, `from`, `to`, `hasMore` and, with `.with_total()` or `.with_total_on_first_page()`,
+  `total`; `links` hold `first`, `prev` and `next`, never `last`. `.with_after_key(..)`,
+  `.with_before_key(..)` and `.with_limit_key(..)` rename the parameters, and `.max_limit(..)`
+  bounds `page[limit]` (250 by default). Differences with upstream: a cursor that isn't one of
+  this index's sort order, or is sent under the other name, is a `400` naming the parameter
+  (laravel-rust alone would answer the first page); `from` and `to` are `null` when no page lies in
+  that direction; and a `page[before]` response links `next` too. When a request sends both
+  cursors, `page[before]` wins, as upstream.
 - **Single-resource routes** (show, related, relationship, store, update, destroy) reject `sort`
   and `page` with a `400`; only the index sorts and paginates.
 - **Query parameter names** follow JSON:API 1.0: names made only of a-z are reserved for the
@@ -312,7 +326,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Filters `WhereIdIn`, `WhereIdNotIn`, `Where`, `WhereIn`, `WhereNotIn`, `WhereHas`, custom | ✓ | ✓ (`where_has` takes ids) |
 | Sorts by attribute, custom sorts, default sort | ✓ | ✓ |
 | Page pagination with meta and links | ✓ | ✓ |
-| Cursor pagination | ✓ | — |
+| Cursor pagination | ✓ | ✓ (`CursorPagination`; a foreign cursor is a `400`) |
 | Authorizers per action, including related/relationship reads | ✓ | ✓ (`Resource::authorize`) |
 | `indexQuery` / `relatableQuery` scoping | ✓ | ✓ `Resource::scope` applies to every lookup of the type, included and related resources too; no per-relationship hook |
 | Store / update / destroy with validation and `source.pointer` | ✓ | ✓ |

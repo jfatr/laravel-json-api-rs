@@ -12,6 +12,9 @@ type Apply<M> = Arc<dyn Fn(Builder<M>, bool) -> Builder<M> + Send + Sync>;
 #[must_use]
 pub struct Sort<M> {
     pub(crate) name: String,
+    /// The column a [`Sort::column`] orders by, so cursor pagination knows whether the order
+    /// already holds the key.
+    pub(crate) column: Option<String>,
     apply: Apply<M>,
 }
 
@@ -19,6 +22,7 @@ impl<M> Clone for Sort<M> {
     fn clone(&self) -> Self {
         Self {
             name: self.name.clone(),
+            column: self.column.clone(),
             apply: Arc::clone(&self.apply),
         }
     }
@@ -36,14 +40,17 @@ impl<M: Model> Sort<M> {
     /// Sort by a column, such as `Sort::column("createdAt", "created_at")`.
     pub fn column(name: impl Into<String>, column: impl Into<String>) -> Self {
         let column = column.into();
-        Self::custom(name, move |query, descending| {
-            let column = col(&column);
+        let ordered = column.clone();
+        let mut sort = Self::custom(name, move |query, descending| {
+            let column = col(&ordered);
             query.order_by(if descending {
                 column.desc()
             } else {
                 column.asc()
             })
-        })
+        });
+        sort.column = Some(column);
+        sort
     }
 
     /// Sort with a callback that receives the query and whether the request asked for
@@ -54,6 +61,7 @@ impl<M: Model> Sort<M> {
     ) -> Self {
         Self {
             name: name.into(),
+            column: None,
             apply: Arc::new(apply),
         }
     }

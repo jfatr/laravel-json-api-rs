@@ -3,7 +3,7 @@
 use crate::document::ResourceObject;
 use crate::error::JsonApiError;
 use crate::filter::Filter;
-use crate::pagination::PagePagination;
+use crate::pagination::Pagination;
 use crate::query::{IncludeTree, QueryParameters, SortField};
 use crate::relationship::Relationship;
 use crate::sort::Sort;
@@ -171,7 +171,7 @@ pub struct Schema<M> {
     pub(crate) filters: Vec<Filter<M>>,
     pub(crate) sorts: Vec<Sort<M>>,
     pub(crate) default_sort: Vec<SortField>,
-    pub(crate) pagination: Option<PagePagination>,
+    pub(crate) pagination: Option<Pagination>,
     pub(crate) max_depth: usize,
     rename_all: Option<RenameAll>,
 }
@@ -298,10 +298,11 @@ impl<M: Resource> Schema<M> {
         self
     }
 
-    /// Paginate the index.
+    /// Paginate the index, by page ([`PagePagination`](crate::PagePagination)) or by cursor
+    /// ([`CursorPagination`](crate::CursorPagination)).
     #[must_use = "Schema is a builder: use the returned schema"]
-    pub fn paginate(mut self, pagination: PagePagination) -> Self {
-        self.pagination = Some(pagination);
+    pub fn paginate(mut self, pagination: impl Into<Pagination>) -> Self {
+        self.pagination = Some(pagination.into());
         self
     }
 

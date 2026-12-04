@@ -4,6 +4,7 @@ use crate::document::{JsonApiResponse, MEDIA_TYPE};
 use crate::encoder;
 use crate::error::JsonApiError;
 use crate::negotiation;
+use crate::pagination::{CursorPagination, CursorRequest, Pagination, Total, decode_cursor};
 use crate::query::IncludeTree;
 use crate::query::QueryParameters;
 use crate::relationship::{BoxFuture, Mode, Relationship};
@@ -12,6 +13,7 @@ use crate::schema::{
     query_on, schema,
 };
 use laravel::axum::extract::Request as HttpRequest;
+use laravel::db::{Builder, col};
 use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
 use laravel::model::{CreateBuilder, Fill, UpdateBuilder};
 use laravel::routing::{Params, Router};
@@ -576,6 +578,7 @@ async fn index<M: Resource>(
     } else {
         &parameters.sort
     };
+    let mut key_sorted = false;
     for field in sorts {
         let sort = schema
             .sorts
@@ -587,42 +590,49 @@ async fn index<M: Resource>(
                     format!("Sort parameter {} is not allowed.", field.name),
                 )
             })?;
+        key_sorted |= sort.column.as_deref() == Some(M::META.key.name());
         query = sort.apply(query, field.descending);
     }
 
-    let page = match &schema.pagination {
-        Some(pagination) => pagination.resolve(&parameters.page)?,
-        None if parameters.page.is_empty() => None,
+    let url = context
+        .base_url
+        .as_ref()
+        .map(|base| format!("{base}/{}", M::TYPE));
+    let (models, page) = match &schema.pagination {
+        None if parameters.page.is_empty() => (query.get().await?, None),
         None => {
             return Err(JsonApiError::bad_parameter(
                 "page",
                 "This resource is not paginated.",
             ));
         }
-    };
-    let (models, page) = match page {
-        None => (query.get().await?, None),
-        Some((number, size)) => {
-            let paginator = query.paginate(size).page(number).await?;
-            let meta = json!({
-                "currentPage": paginator.current_page(),
-                "perPage": paginator.per_page(),
-                "from": (!paginator.items().is_empty()).then(|| (number - 1) * size + 1),
-                "to": (!paginator.items().is_empty()).then(|| (number - 1) * size + paginator.items().len() as u64),
-                "total": paginator.total(),
-                "lastPage": paginator.last_page(),
-            });
-            let links = context.base_url.as_ref().map(|base| {
-                page_links(
-                    &format!("{base}/{}", M::TYPE),
-                    request,
-                    number,
-                    size,
-                    paginator.last_page(),
-                )
-            });
-            (paginator.into_items(), Some((meta, links)))
-        }
+        Some(Pagination::Page(pagination)) => match pagination.resolve(&parameters.page)? {
+            None => (query.get().await?, None),
+            Some((number, size)) => {
+                let paginator = query.paginate(size).page(number).await?;
+                let meta = json!({
+                    "currentPage": paginator.current_page(),
+                    "perPage": paginator.per_page(),
+                    "from": (!paginator.items().is_empty()).then(|| (number - 1) * size + 1),
+                    "to": (!paginator.items().is_empty()).then(|| (number - 1) * size + paginator.items().len() as u64),
+                    "total": paginator.total(),
+                    "lastPage": paginator.last_page(),
+                });
+                let links = url
+                    .as_deref()
+                    .map(|url| page_links(url, request, number, size, paginator.last_page()));
+                (paginator.into_items(), Some((meta, links)))
+            }
+        },
+        Some(Pagination::Cursor(pagination)) => match pagination.resolve(&parameters.page)? {
+            None => (query.get().await?, None),
+            Some(page) => {
+                let (models, meta, links) =
+                    cursor_page(query, pagination, page, key_sorted, url.as_deref(), request)
+                        .await?;
+                (models, Some((meta, links)))
+            }
+        },
     };
 
     let (data, included) = encoder::compound(models, &tree, request, &context).await?;
@@ -636,20 +646,34 @@ async fn index<M: Resource>(
     Ok(JsonApiResponse::ok(Value::Object(document)))
 }
 
+/// The request's query parameters other than `page[..]`, which every pagination link keeps.
+fn kept_parameters(request: &Request) -> Vec<(String, String)> {
+    let query = request.uri().query().unwrap_or_default();
+    form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, _)| !key.starts_with("page["))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect()
+}
+
+/// `url` with the request's other parameters and the `page` parameters.
+fn page_link(url: &str, kept: &[(String, String)], page: &[(&str, &str)]) -> Value {
+    let mut serializer = form_urlencoded::Serializer::new(String::new());
+    serializer.extend_pairs(kept);
+    serializer.extend_pairs(page);
+    Value::String(format!("{url}?{}", serializer.finish()))
+}
+
 /// The `first`, `prev`, `next` and `last` links of a page, keeping the request's other
 /// parameters.
 fn page_links(url: &str, request: &Request, number: u64, size: u64, last: u64) -> Value {
-    let query = request.uri().query().unwrap_or_default();
-    let kept: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
-        .filter(|(key, _)| !key.starts_with("page["))
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
+    let kept = kept_parameters(request);
+    let size = size.to_string();
     let link = |page: u64| {
-        let mut serializer = form_urlencoded::Serializer::new(String::new());
-        serializer.extend_pairs(&kept);
-        serializer.append_pair("page[number]", &page.to_string());
-        serializer.append_pair("page[size]", &size.to_string());
-        Value::String(format!("{url}?{}", serializer.finish()))
+        page_link(
+            url,
+            &kept,
+            &[("page[number]", &page.to_string()), ("page[size]", &size)],
+        )
     };
     let last = last.max(1);
     let mut links = Map::new();
@@ -662,6 +686,101 @@ fn page_links(url: &str, request: &Request, number: u64, size: u64, last: u64) -
     }
     links.insert("last".to_owned(), link(last));
     Value::Object(links)
+}
+
+/// One cursor page of the sorted index query: its resources, `meta.page`, and the `first`,
+/// `prev` and `next` links when the server writes links.
+async fn cursor_page<M: Resource>(
+    mut query: Builder<M>,
+    pagination: &CursorPagination,
+    page: CursorRequest,
+    key_sorted: bool,
+    url: Option<&str>,
+    request: &Request,
+) -> Result<(Vec<M>, Value, Option<Value>), JsonApiError> {
+    let counted = match pagination.total {
+        Total::Always => true,
+        Total::FirstPage => page.cursor.is_none(),
+        Total::Never => false,
+    };
+    let total = if counted {
+        Some(query.count().await?)
+    } else {
+        None
+    };
+    if pagination.key_sort && !key_sorted {
+        let key = col(M::META.key.name());
+        query = query.order_by(if pagination.descending {
+            key.desc()
+        } else {
+            key.asc()
+        });
+    }
+    // An empty cursor is no cursor: the first page, never the request's own `cursor` parameter.
+    let text = page
+        .cursor
+        .as_ref()
+        .map_or("", |cursor| cursor.text.as_str());
+    let paginator = query.cursor_paginate(page.limit).cursor(text).await?;
+    let previous = paginator.previous_cursor();
+    let next = paginator.next_cursor();
+
+    if let Some(cursor) = &page.cursor {
+        // The framework answers the first page for a cursor that doesn't name every ordered
+        // column, such as one from another sort. An "after" cursor it accepts never gives the
+        // first page, and a "before" one always leaves a page after it; otherwise the columns
+        // must cover those of the cursors this page returns.
+        let ignored = if cursor.before {
+            !paginator.has_more_pages()
+        } else {
+            paginator.on_first_page()
+        };
+        let foreign = previous
+            .iter()
+            .chain(&next)
+            .filter_map(|edge| decode_cursor(edge))
+            .any(|(columns, _)| !columns.is_subset(&cursor.columns));
+        if ignored || foreign {
+            return Err(JsonApiError::bad_parameter(
+                cursor.parameter.clone(),
+                "This cursor does not belong to the requested sort order.",
+            ));
+        }
+    }
+
+    let mut meta = json!({
+        "perPage": paginator.per_page(),
+        "from": previous,
+        "to": next,
+        "hasMore": paginator.has_more_pages(),
+    });
+    if let Some(total) = total {
+        meta["total"] = json!(total);
+    }
+    let links = url.map(|url| {
+        let kept = kept_parameters(request);
+        let limit = paginator.per_page().to_string();
+        let limit = (format!("page[{}]", pagination.limit), limit);
+        let mut links = Map::new();
+        links.insert(
+            "first".to_owned(),
+            page_link(url, &kept, &[(&limit.0, &limit.1)]),
+        );
+        if !paginator.items().is_empty() {
+            let before = format!("page[{}]", pagination.before);
+            let after = format!("page[{}]", pagination.after);
+            for (name, key, cursor) in [("prev", &before, &previous), ("next", &after, &next)] {
+                if let Some(cursor) = cursor {
+                    links.insert(
+                        name.to_owned(),
+                        page_link(url, &kept, &[(key, cursor), (&limit.0, &limit.1)]),
+                    );
+                }
+            }
+        }
+        Value::Object(links)
+    });
+    Ok((paginator.into_items(), meta, links))
 }
 
 async fn show<M: Resource>(
