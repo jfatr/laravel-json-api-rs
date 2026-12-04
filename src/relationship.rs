@@ -6,7 +6,9 @@ use crate::error::JsonApiError;
 use crate::query::IncludeTree;
 use crate::schema::{Context, Resource, schema};
 use laravel::db::{Builder, IntoExpr, Values};
-use laravel::model::{Column, ComparableTo, IntoEager, IntoKeys, ManyToMany, Model, ModelList, Relation};
+use laravel::model::{
+    Column, ComparableTo, IntoEager, IntoKeys, ManyToMany, Model, ModelList, Relation,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -594,7 +596,8 @@ where
             }
             if mode != Mode::Detach && !keys.is_empty() {
                 let owner: Option<T> = column_value(Some(M::META.key.get(parent)))?;
-                let owner = owner.ok_or_else(|| laravel::Error::msg("a key never converts to NULL"))?;
+                let owner =
+                    owner.ok_or_else(|| laravel::Error::msg("a key never converts to NULL"))?;
                 crate::schema::base_query::<R>()
                     .filter(R::META.key.is_in(keys))
                     .update_values(Values::new().set(self.foreign_key.name(), owner))

@@ -763,7 +763,12 @@ async fn check_relationships<M: Resource>(
                 "A relationship member must have a data member.",
             )
         })?;
-        check_linkage(relationship, data, &format!("/data/relationships/{name}/data")).await?;
+        check_linkage(
+            relationship,
+            data,
+            &format!("/data/relationships/{name}/data"),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1087,10 +1092,9 @@ async fn write_relationship<M: Resource>(
         JsonApiError::bad_document("/", "The request document must have a data member.")
     })?;
     let ids = check_linkage(relationship, data, "/data").await?;
-    let written = laravel::db::transaction(async |_| {
-        relationship.inner.write(&model, mode, ids).await
-    })
-    .await?;
+    let written =
+        laravel::db::transaction(async |_| relationship.inner.write(&model, mode, ids).await)
+            .await?;
     written.map_err(forbidden)?;
     if mode != Mode::Replace {
         return Ok(JsonApiResponse::no_content());
