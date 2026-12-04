@@ -11,7 +11,7 @@ writes and error objects with `source.pointer`.
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.1", features = ["database-sqlite"] }
-laravel-json-api = { git = "…" }
+laravel-json-api = "0.1"
 ```
 
 Requires Rust 1.99 and laravel-rust 0.1.1 or later. The dependency on laravel-rust is a caret

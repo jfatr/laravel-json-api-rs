@@ -5,10 +5,10 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 description = "JSON:API servers for laravel-rust: schemas, compound documents, query parameters and resource routes"
+repository = "https://github.com/jfatr/laravel-json-api-rs"
 readme = "README.md"
 keywords = ["laravel", "jsonapi", "json-api", "api", "rest"]
 categories = ["web-programming::http-server"]
-publish = false
 
 [lib]
 name = "laravel_json_api"
