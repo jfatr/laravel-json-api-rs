@@ -556,7 +556,7 @@ async fn index<M: Resource>(
         }
     };
 
-    let (data, included) = encoder::compound(models, &tree, &context).await?;
+    let (data, included) = encoder::compound(models, &tree, request, &context).await?;
     let mut document = document(Value::Array(data), included);
     if let Some((meta, links)) = page {
         document.insert("meta".to_owned(), json!({ "page": meta }));
@@ -604,7 +604,7 @@ async fn show<M: Resource>(
     let (context, tree) = Context::for_request::<M>(&parameters, server.base_url(request, 2))?;
     let model = find::<M>(id, request).await?;
     authorize(M::authorize(Action::Show(&model), request)).await?;
-    let (data, included) = encoder::compound(vec![model], &tree, &context).await?;
+    let (data, included) = encoder::compound(vec![model], &tree, request, &context).await?;
     let data = data.into_iter().next().unwrap_or(Value::Null);
     Ok(JsonApiResponse::ok(Value::Object(document(data, included))))
 }
@@ -627,9 +627,12 @@ async fn show_related<M: Resource>(
     authorize(M::authorize(Action::ShowRelated(&model, name), request)).await?;
     relationship
         .inner
-        .load(std::slice::from_mut(&mut model))
+        .load(std::slice::from_mut(&mut model), request, &context)
         .await?;
-    let (data, included) = relationship.inner.related(&model, &tree, &context).await?;
+    let (data, included) = relationship
+        .inner
+        .related(&model, &tree, request, &context)
+        .await?;
     let mut document = document(data, included);
     if let Some(base) = &context.base_url {
         document.insert(
@@ -657,15 +660,16 @@ async fn show_relationship<M: Resource>(
             "Relationship routes do not support include.",
         ));
     }
-    // Only for its validation of `fields`: this route answers resource identifiers.
-    relationship.inner.related_context(&parameters, None)?;
+    // Validates `fields`, though this route answers resource identifiers, and records the
+    // related resources the related type's scope hides.
+    let (context, _) = relationship.inner.related_context(&parameters, None)?;
     let model = find::<M>(id, request).await?;
     authorize(M::authorize(
         Action::ShowRelationship(&model, name),
         request,
     ))
     .await?;
-    let document = relationship_document(server, relationship, model, request).await?;
+    let document = relationship_document(server, relationship, model, request, &context).await?;
     Ok(JsonApiResponse::ok(Value::Object(document)))
 }
 
@@ -988,10 +992,11 @@ fn write_error<M: Resource>(error: laravel::Error) -> JsonApiError {
 /// Encode one model as the primary data of a response, with the request's includes.
 async fn single<M: Resource>(
     model: M,
+    request: &Request,
     context: &Context,
     tree: &IncludeTree,
 ) -> Result<Map<String, Value>, JsonApiError> {
-    let (data, included) = encoder::compound(vec![model], tree, context).await?;
+    let (data, included) = encoder::compound(vec![model], tree, request, context).await?;
     Ok(document(
         data.into_iter().next().unwrap_or(Value::Null),
         included,
@@ -1021,7 +1026,7 @@ where
         M::TYPE,
         key_of(&model)
     );
-    let document = single(model, &context, &tree).await?;
+    let document = single(model, &request, &context, &tree).await?;
     Ok(
         JsonApiResponse::with_status(StatusCode::CREATED, Value::Object(document))
             .location(location),
@@ -1046,7 +1051,7 @@ where
     flatten_input::<M>(&mut request);
     let input = validate::<M, I>(&request).await?;
     let model = update(model, input).await.map_err(write_error::<M>)?;
-    let document = single(model, &context, &tree).await?;
+    let document = single(model, &request, &context, &tree).await?;
     Ok(JsonApiResponse::ok(Value::Object(document)))
 }
 
@@ -1064,21 +1069,25 @@ async fn destroy<M: Resource>(
 }
 
 /// The resource linkage document of `name` for the model with key `id`, as the relationship
-/// route answers it.
+/// route answers it, without the related resources the related type's scope hides.
 async fn relationship_document<M: Resource>(
     server: &Server,
     relationship: &Relationship<M>,
     mut model: M,
     request: &Request,
+    context: &Context,
 ) -> laravel::Result<Map<String, Value>> {
     relationship
         .inner
-        .load(std::slice::from_mut(&mut model))
+        .load(std::slice::from_mut(&mut model), request, context)
         .await?;
     let mut document = Map::new();
     document.insert(
         "data".to_owned(),
-        relationship.inner.linkage(&model).unwrap_or(Value::Null),
+        relationship
+            .inner
+            .linkage(&model, context)
+            .unwrap_or(Value::Null),
     );
     if let Some(base) = server.base_url(request, 4) {
         let (name, id) = (&relationship.name, key_of(&model));
@@ -1110,7 +1119,7 @@ async fn write_relationship<M: Resource>(
             "Relationship routes do not support include.",
         ));
     }
-    relationship.inner.related_context(&parameters, None)?;
+    let (context, _) = relationship.inner.related_context(&parameters, None)?;
     let mut model = find::<M>(id, request).await?;
     let action = match mode {
         Mode::Replace => Action::UpdateRelationship(&model, name),
@@ -1159,7 +1168,7 @@ async fn write_relationship<M: Resource>(
             return Ok(None);
         }
         let stored = crate::relationship::stored(&model).await?;
-        relationship_document(server, relationship, stored, request)
+        relationship_document(server, relationship, stored, request, &context)
             .await
             .map(Some)
     };

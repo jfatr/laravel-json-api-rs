@@ -290,11 +290,19 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
 
     fn is_many(&self) -> bool;
 
-    /// The resource linkage of a model that holds the relation, or `None` when it isn't loaded.
-    fn linkage(&self, model: &M) -> Option<Value>;
+    /// The resource linkage of a model that holds the relation, without the related resources
+    /// the request's scope hides, or `None` when it isn't loaded.
+    fn linkage(&self, model: &M, context: &Context) -> Option<Value>;
 
-    /// Load the relation into every model, with one query.
-    fn load<'a>(&'a self, models: &'a mut [M]) -> BoxFuture<'a, laravel::Result<()>>;
+    /// Load the relation into every model, with one query, under the related type's scope for
+    /// the request: a to-many relation loads only what the scope keeps, and a to-one relation
+    /// records in `context` the resources the scope hides, with one more query.
+    fn load<'a>(
+        &'a self,
+        models: &'a mut [M],
+        request: &'a Request,
+        context: &'a Context,
+    ) -> BoxFuture<'a, laravel::Result<()>>;
 
     /// Add the related resources of `parents`, which hold the relation, to `included`, and
     /// follow the include paths below them.
@@ -302,6 +310,7 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
         &'a self,
         parents: &'a [M],
         tree: &'a IncludeTree,
+        request: &'a Request,
         context: &'a Context,
         included: &'a mut Included,
     ) -> BoxFuture<'a, laravel::Result<()>>;
@@ -312,6 +321,7 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
         &'a self,
         parent: &'a M,
         tree: &'a IncludeTree,
+        request: &'a Request,
         context: &'a Context,
     ) -> BoxFuture<'a, laravel::Result<(Value, Vec<Value>)>>;
 
@@ -387,14 +397,51 @@ struct Definition<F, M, R> {
     writer: Option<Box<dyn Writer<M, R>>>,
 }
 
-impl<F, M, R> Definition<F, M, R> {
-    /// The related models a parent holds, or `None` when the relation isn't loaded.
-    fn related_of<'a>(&self, parent: &'a M) -> Option<Vec<&'a R>> {
+impl<F, M, R: Resource> Definition<F, M, R> {
+    /// The related models a parent holds, without those the request's scope hides, or `None`
+    /// when the relation isn't loaded.
+    fn related_of<'a>(&self, parent: &'a M, context: &Context) -> Option<Vec<&'a R>> {
+        let visible =
+            |related: &&R| !context.is_hidden(R::TYPE, &key_of(*related).to_string());
         match &self.loaded {
-            Loaded::One(read) => read(parent).map(|related| related.into_iter().collect()),
-            Loaded::Many(read) => read(parent).map(|related| related.iter().collect()),
+            Loaded::One(read) => {
+                read(parent).map(|related| related.into_iter().filter(visible).collect())
+            }
+            Loaded::Many(read) => {
+                read(parent).map(|related| related.iter().filter(visible).collect())
+            }
         }
     }
+}
+
+/// The most keys one scope check binds, as the framework's eager loads do, so no query exceeds
+/// a database's limit on bound parameters.
+const CHUNK: usize = 1000;
+
+/// Record in `context` the loaded to-one resources that `R::scope` hides for the request: the
+/// framework fills a to-one relation that can't be empty with its row or fails, so the scope is
+/// checked after the load rather than in it.
+async fn hide_scoped_out<R: Resource>(
+    related: Vec<&R>,
+    request: &Request,
+    context: &Context,
+) -> laravel::Result<()> {
+    let mut keys: BTreeMap<String, R::Key> = BTreeMap::new();
+    for model in related {
+        let key = key_of(model);
+        keys.entry(key.to_string()).or_insert_with(|| key.clone());
+    }
+    let values: Vec<R::Key> = keys.values().cloned().collect();
+    let mut visible = HashSet::new();
+    for chunk in values.chunks(CHUNK) {
+        let found = R::scope(request, crate::schema::base_query::<R>())?
+            .filter(R::META.key.is_in(chunk.to_vec()))
+            .get()
+            .await?;
+        visible.extend(found.iter().map(|model| key_of(model).to_string()));
+    }
+    context.hide(R::TYPE, keys.into_keys().filter(|id| !visible.contains(id)));
+    Ok(())
 }
 
 impl<F, M, R> AnyRelationship<M> for Definition<F, M, R>
@@ -411,28 +458,61 @@ where
         matches!(self.loaded, Loaded::Many(_))
     }
 
-    fn linkage(&self, model: &M) -> Option<Value> {
+    fn linkage(&self, model: &M, context: &Context) -> Option<Value> {
         let identify = |related: &R| identifier(R::TYPE, &key_of(related).to_string());
-        match &self.loaded {
-            Loaded::One(read) => read(model).map(|related| related.map_or(Value::Null, identify)),
-            Loaded::Many(read) => {
-                read(model).map(|related| Value::Array(related.iter().map(identify).collect()))
-            }
-        }
-        .or_else(|| self.writer.as_ref()?.linkage(model))
+        let Some(related) = self.related_of(model, context) else {
+            return self.writer.as_ref()?.linkage(model);
+        };
+        Some(if self.is_many() {
+            Value::Array(related.into_iter().map(identify).collect())
+        } else {
+            related.into_iter().next().map_or(Value::Null, identify)
+        })
     }
 
-    fn load<'a>(&'a self, models: &'a mut [M]) -> BoxFuture<'a, laravel::Result<()>> {
-        if models.is_empty() {
-            return Box::pin(async { Ok(()) });
-        }
-        models.load(self.relation)
+    fn load<'a>(
+        &'a self,
+        models: &'a mut [M],
+        request: &'a Request,
+        context: &'a Context,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async move {
+            if models.is_empty() {
+                return Ok(());
+            }
+            match &self.loaded {
+                Loaded::Many(_) => {
+                    // The clauses run as `query` builds the load, so a failing scope is known
+                    // before any row is read.
+                    let mut failure = None;
+                    let scoped =
+                        self.relation
+                            .query(|query| match R::scope(request, query.clone()) {
+                                Ok(scoped) => scoped,
+                                Err(error) => {
+                                    failure = Some(error);
+                                    query
+                                }
+                            });
+                    if let Some(error) = failure {
+                        return Err(error);
+                    }
+                    models.load(scoped).await
+                }
+                Loaded::One(read) => {
+                    models.load(self.relation).await?;
+                    let related = models.iter().filter_map(|model| read(model).flatten());
+                    hide_scoped_out::<R>(related.collect(), request, context).await
+                }
+            }
+        })
     }
 
     fn include<'a>(
         &'a self,
         parents: &'a [M],
         tree: &'a IncludeTree,
+        request: &'a Request,
         context: &'a Context,
         included: &'a mut Included,
     ) -> BoxFuture<'a, laravel::Result<()>> {
@@ -440,18 +520,18 @@ where
             let mut seen = HashSet::new();
             let mut related: Vec<R> = Vec::new();
             for parent in parents {
-                for model in self.related_of(parent).into_iter().flatten() {
+                for model in self.related_of(parent, context).into_iter().flatten() {
                     if seen.insert(key_of(model).clone()) {
                         related.push(model.clone());
                     }
                 }
             }
-            encoder::load(&mut related, tree).await?;
+            encoder::load(&mut related, tree, request, context).await?;
             let schema = schema::<R>();
             for model in &related {
                 included.add(schema.resource_object(model, context)?);
             }
-            encoder::include(&related, tree, context, included).await
+            encoder::include(&related, tree, request, context, included).await
         })
     }
 
@@ -459,16 +539,17 @@ where
         &'a self,
         parent: &'a M,
         tree: &'a IncludeTree,
+        request: &'a Request,
         context: &'a Context,
     ) -> BoxFuture<'a, laravel::Result<(Value, Vec<Value>)>> {
         Box::pin(async move {
             let related: Vec<R> = self
-                .related_of(parent)
+                .related_of(parent, context)
                 .unwrap_or_default()
                 .into_iter()
                 .cloned()
                 .collect();
-            let (data, included) = encoder::compound(related, tree, context).await?;
+            let (data, included) = encoder::compound(related, tree, request, context).await?;
             let data = if self.is_many() {
                 Value::Array(data)
             } else {

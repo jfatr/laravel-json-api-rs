@@ -18,7 +18,7 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 /// A model exposed as a JSON:API resource type.
 ///
@@ -62,8 +62,15 @@ pub trait Resource: Model + Serialize {
     }
 
     /// Constrain every query that finds resources of this type for the request: the index, the
-    /// resource that `show`, `update`, `destroy` and the relationship routes address. Use it to
-    /// scope reads to a tenant. Leaves the query unchanged by default.
+    /// resource that `show`, `update`, `destroy` and the relationship routes address, and the
+    /// related resources of this type that an include path, a related route or a relationship
+    /// route loads, as laravel-json-api's `relatableQuery` does. Use it to scope reads to a
+    /// tenant. Leaves the query unchanged by default.
+    ///
+    /// A to-many relationship loads only the related resources the scope keeps. A to-one
+    /// relationship loads its resource and then checks it against the scope, so a
+    /// `BelongsTo<User>` that can't be empty still loads; a resource the scope hides reads as
+    /// empty linkage (`null`) and is left out of `included`.
     ///
     /// # Errors
     ///
@@ -439,7 +446,7 @@ impl<M: Resource> Schema<M> {
                     }),
                 );
             }
-            if let Some(data) = relationship.inner.linkage(model) {
+            if let Some(data) = relationship.inner.linkage(model, context) {
                 member.insert("data".to_owned(), data);
             }
             if !member.is_empty() {
@@ -461,15 +468,39 @@ impl<M: Resource> Schema<M> {
     }
 }
 
-/// What every resource object of one response depends on: its links and sparse fieldsets.
+/// What every resource object of one response depends on: its links, sparse fieldsets and the
+/// related resources that their type's scope hides.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Context {
     /// The server's URL, such as `http://localhost/api/v1`, or `None` when links are off.
     pub(crate) base_url: Option<String>,
     pub(crate) fields: HashMap<String, HashSet<String>>,
+    /// The ids, by type, of the loaded related resources that `Resource::scope` hides for the
+    /// request. A scope depends on the request and the type alone, so an id hidden through one
+    /// relationship is hidden through every other.
+    hidden: Arc<Mutex<HashMap<&'static str, HashSet<String>>>>,
 }
 
 impl Context {
+    /// Record related resources of `kind` that the request's scope hides.
+    pub(crate) fn hide(&self, kind: &'static str, ids: impl IntoIterator<Item = String>) {
+        self.hidden
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(kind)
+            .or_default()
+            .extend(ids);
+    }
+
+    /// Whether the request's scope hides the resource of `kind` with `id`.
+    pub(crate) fn is_hidden(&self, kind: &str, id: &str) -> bool {
+        self.hidden
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(kind)
+            .is_some_and(|ids| ids.contains(id))
+    }
+
     pub(crate) fn wants(&self, kind: &str, field: &str) -> bool {
         self.fields
             .get(kind)
@@ -508,6 +539,7 @@ impl Context {
             Self {
                 base_url,
                 fields: parameters.fields.clone(),
+                hidden: Arc::default(),
             },
             tree,
         ))
@@ -700,7 +732,7 @@ pub(crate) fn schema<M: Resource>() -> Arc<Schema<M>> {
     let schemas = SCHEMAS.get_or_init(Default::default);
     let cached = schemas
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner)
         .get(&TypeId::of::<M>())
         .cloned();
     let any = cached.unwrap_or_else(|| {
@@ -709,7 +741,7 @@ pub(crate) fn schema<M: Resource>() -> Arc<Schema<M>> {
         Arc::clone(
             schemas
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .entry(TypeId::of::<M>())
                 .or_insert(built),
         )

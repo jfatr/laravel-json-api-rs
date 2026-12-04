@@ -83,7 +83,8 @@ impl Resource for Post {
     }
 
     fn scope(request: &laravel::http::Request, query: laravel::db::Builder<Self>) -> laravel::Result<laravel::db::Builder<Self>> {
-        // Constrain every lookup: index, show, update, destroy and relationship routes.
+        // Constrain every lookup: index, show, update, destroy, relationship routes, and the
+        // posts that an include or a related route reaches from another type.
         Ok(query)
     }
 }
@@ -266,8 +267,16 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 - **Includes and authorization**: as in laravel-json-api (and its fork), `include` does not
   consult `Action::ShowRelated` or `Action::ShowRelationship`; those guard their own routes.
   Whether a relationship can be included is decided in the schema: `.not_includable()` (the
-  fork's `cannotEagerLoad()`) rejects include paths through it, and `Resource::scope` constrains
-  the primary resources. The fork's per-request `hidden(fn($request))` has no equivalent yet.
+  fork's `cannotEagerLoad()`) rejects include paths through it. The fork's per-request
+  `hidden(fn($request))` has no equivalent yet.
+- **Scoping related resources**: `Resource::scope` constrains the primary resources and, like
+  `relatableQuery`, every related resource of its type that an include, a related route or a
+  relationship route loads, so an include never shows a row the scope hides (another tenant's).
+  A to-many relationship loads only what the scope keeps; a to-one relationship is loaded and
+  then checked against the scope with one more query, so a `BelongsTo<Post>` that can't be empty
+  still loads, and a hidden post reads as `null` linkage and is left out of `included`. The scope
+  belongs to the related type: a per-relationship `relatableQuery` on the parent schema has no
+  equivalent yet.
 - **Links** are on by default; `Server::links(false)` turns every `links` member off (the
   `Location` header of a `201` is still sent), like `jsonapi.links` in the PHP fork.
 
@@ -282,7 +291,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Page pagination with meta and links | ✓ | ✓ |
 | Cursor pagination | ✓ | — |
 | Authorizers per action, including related/relationship reads | ✓ | ✓ (`Resource::authorize`) |
-| `indexQuery` / `relatableQuery` scoping | ✓ | Partial: `Resource::scope` applies to every lookup of the type, not yet to included or related resources |
+| `indexQuery` / `relatableQuery` scoping | ✓ | ✓ `Resource::scope` applies to every lookup of the type, included and related resources too; no per-relationship hook |
 | Store / update / destroy with validation and `source.pointer` | ✓ | ✓ |
 | Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | ✓ (`update_relationships`; `belongs_to_many!`, or a declared `foreign_key` for `belongs_to`, with `owner_key` when the relation has one, and `has_many`, with `local_key` when the relation has one) |
 | Related identifiers in a request document checked for type (`422`) and existence (`404`) | ✓ | ✓ |

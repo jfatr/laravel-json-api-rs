@@ -3,14 +3,21 @@
 use crate::document::Included;
 use crate::query::IncludeTree;
 use crate::schema::{Context, Resource, schema};
+use laravel::http::Request;
 use serde_json::Value;
 
-/// Load the relationships the first level of `tree` names into every model, one query each.
-pub(crate) async fn load<M: Resource>(models: &mut [M], tree: &IncludeTree) -> laravel::Result<()> {
+/// Load the relationships the first level of `tree` names into every model, each constrained by
+/// its related type's [`Resource::scope`] for the request.
+pub(crate) async fn load<M: Resource>(
+    models: &mut [M],
+    tree: &IncludeTree,
+    request: &Request,
+    context: &Context,
+) -> laravel::Result<()> {
     let schema = schema::<M>();
     for (name, _) in tree.children() {
         if let Some(relationship) = schema.relationship_named(name) {
-            relationship.inner.load(models).await?;
+            relationship.inner.load(models, request, context).await?;
         }
     }
     Ok(())
@@ -21,6 +28,7 @@ pub(crate) async fn load<M: Resource>(models: &mut [M], tree: &IncludeTree) -> l
 pub(crate) async fn include<M: Resource>(
     models: &[M],
     tree: &IncludeTree,
+    request: &Request,
     context: &Context,
     included: &mut Included,
 ) -> laravel::Result<()> {
@@ -29,7 +37,7 @@ pub(crate) async fn include<M: Resource>(
         if let Some(relationship) = schema.relationship_named(name) {
             relationship
                 .inner
-                .include(models, children, context, included)
+                .include(models, children, request, context, included)
                 .await?;
         }
     }
@@ -40,16 +48,17 @@ pub(crate) async fn include<M: Resource>(
 pub(crate) async fn compound<M: Resource>(
     mut models: Vec<M>,
     tree: &IncludeTree,
+    request: &Request,
     context: &Context,
 ) -> laravel::Result<(Vec<Value>, Vec<Value>)> {
-    load(&mut models, tree).await?;
+    load(&mut models, tree, request, context).await?;
     let schema = schema::<M>();
     let mut primary = models
         .iter()
         .map(|model| schema.resource_object(model, context))
         .collect::<laravel::Result<Vec<_>>>()?;
     let mut included = Included::default();
-    include(&models, tree, context, &mut included).await?;
+    include(&models, tree, request, context, &mut included).await?;
     let included = included.finish(&mut primary);
     let encode =
         |resource| serde_json::to_value(resource).map_err(|error| laravel::Error::new(500, error));
