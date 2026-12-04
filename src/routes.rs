@@ -6,7 +6,7 @@ use crate::error::JsonApiError;
 use crate::negotiation;
 use crate::query::IncludeTree;
 use crate::query::QueryParameters;
-use crate::relationship::BoxFuture;
+use crate::relationship::{BoxFuture, Mode, Relationship};
 use crate::schema::{Action, Context, Naming, Resource, Schema, base_query, parse_key, schema};
 use laravel::axum::extract::Request as HttpRequest;
 use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
@@ -369,6 +369,39 @@ impl<M: Resource> ResourceRoutes<'_, M> {
         );
         self
     }
+
+    /// Register `PATCH`, `POST` and `DELETE /type/{id}/relationships/{relationship}`, which
+    /// replace the related resources of a relationship, and add them to or remove them from a
+    /// to-many relationship, as JSON:API 1.0 §Updating Relationships describes.
+    ///
+    /// Only relationships that declare how to write them can be changed: a `#[belongs_to]`
+    /// relationship with its foreign key (`to_one!(.., foreign_key = ..)`), a `#[has_many]` one
+    /// with the related model's foreign key (`to_many!(.., foreign_key = ..)`) and a
+    /// `#[belongs_to_many]` one ([`belongs_to_many!`](crate::belongs_to_many)). Any other
+    /// answers `403`, and so do `POST` and `DELETE` on a to-one relationship. `PATCH` answers
+    /// `200` with the new linkage, `POST` and `DELETE` answer `204`. Each write runs in a
+    /// database transaction.
+    #[allow(clippy::return_self_not_must_use)]
+    pub fn update_relationships(self) -> Self {
+        let uri = format!("/{}/{{id}}/relationships/{{relationship}}", M::TYPE);
+        let route = |mode: Mode| {
+            with_server(
+                Arc::clone(&self.server),
+                move |server, Params((id, name)): Params<(String, String)>, request: Request| async move {
+                    write_relationship::<M>(&server, &id, &name, &request, mode).await
+                },
+            )
+        };
+        let (replace, attach, detach) = (
+            route(Mode::Replace),
+            route(Mode::Attach),
+            route(Mode::Detach),
+        );
+        self.router.patch(&uri, replace);
+        self.router.post(&uri, attach);
+        self.router.delete(&uri, detach);
+        self
+    }
 }
 
 async fn authorize(
@@ -603,28 +636,13 @@ async fn show_relationship<M: Resource>(
     }
     // Only for its validation of `fields`: this route answers resource identifiers.
     relationship.inner.related_context(&parameters, None)?;
-    let mut model = find::<M>(id, request).await?;
+    let model = find::<M>(id, request).await?;
     authorize(M::authorize(
         Action::ShowRelationship(&model, name),
         request,
     ))
     .await?;
-    relationship
-        .inner
-        .load(std::slice::from_mut(&mut model))
-        .await?;
-    let mut document = Map::new();
-    document.insert(
-        "data".to_owned(),
-        relationship.inner.linkage(&model).unwrap_or(Value::Null),
-    );
-    if let Some(base) = server.base_url(request, 4) {
-        let url = format!("{base}/{}/{id}", M::TYPE);
-        document.insert(
-            "links".to_owned(),
-            json!({ "self": format!("{url}/relationships/{name}"), "related": format!("{url}/{name}") }),
-        );
-    }
+    let document = relationship_document(server, relationship, model, request).await?;
     Ok(JsonApiResponse::ok(Value::Object(document)))
 }
 
@@ -739,74 +757,86 @@ async fn check_relationships<M: Resource>(
                 format!("The {name} relationship is not recognised."),
             ));
         };
-        let pointer = format!("/data/relationships/{name}/data");
         let data = member.get("data").ok_or_else(|| {
             JsonApiError::bad_document(
                 format!("/data/relationships/{name}"),
                 "A relationship member must have a data member.",
             )
         })?;
-        let identifiers: Vec<(String, &Value)> = match (relationship.inner.is_many(), data) {
-            (true, Value::Array(items)) => items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| (format!("{pointer}/{index}"), item))
-                .collect(),
-            (false, Value::Null) => vec![],
-            (false, Value::Object(_)) => vec![(pointer.clone(), data)],
-            (true, _) => {
-                return Err(JsonApiError::bad_document(
-                    pointer,
-                    "A to-many relationship expects a list of resource identifiers.",
-                ));
-            }
-            (false, _) => {
-                return Err(JsonApiError::bad_document(
-                    pointer,
-                    "A to-one relationship expects a resource identifier or null.",
-                ));
-            }
-        };
-        let related_type = relationship.inner.related_type();
-        let mut ids = Vec::with_capacity(identifiers.len());
-        for (at, identifier) in &identifiers {
-            let (Some(kind), Some(id)) = (
-                identifier.get("type").and_then(Value::as_str),
-                identifier.get("id").and_then(Value::as_str),
-            ) else {
-                return Err(JsonApiError::bad_document(
-                    at.clone(),
-                    "A resource identifier must have string type and id members.",
-                ));
-            };
-            if kind != related_type {
-                return Err(JsonApiError::from_errors(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    [crate::ErrorObject::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        format!("The {name} relationship accepts {related_type} resources."),
-                    )
-                    .pointer(format!("{at}/type"))],
-                ));
-            }
-            ids.push(id.to_owned());
-        }
-        let missing = relationship.inner.missing(ids.clone()).await?;
-        if let Some(position) = ids.iter().position(|id| missing.contains(id)) {
-            return Err(JsonApiError::from_errors(
-                StatusCode::NOT_FOUND,
-                [crate::ErrorObject::new(
-                    StatusCode::NOT_FOUND,
-                    format!(
-                        "The related resource {related_type} {} does not exist.",
-                        ids[position]
-                    ),
-                )
-                .pointer(identifiers[position].0.clone())],
-            ));
-        }
+        check_linkage(relationship, data, &format!("/data/relationships/{name}/data")).await?;
     }
     Ok(())
+}
+
+/// Check the resource linkage `data` of `relationship`, found at `pointer`: one resource
+/// identifier or null for a to-one relationship, a list for a to-many one, of the related type
+/// (`422`), naming existing resources (`404`). Returns their ids.
+async fn check_linkage<M: Resource>(
+    relationship: &Relationship<M>,
+    data: &Value,
+    pointer: &str,
+) -> Result<Vec<String>, JsonApiError> {
+    let name = &relationship.name;
+    let identifiers: Vec<(String, &Value)> = match (relationship.inner.is_many(), data) {
+        (true, Value::Array(items)) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (format!("{pointer}/{index}"), item))
+            .collect(),
+        (false, Value::Null) => vec![],
+        (false, Value::Object(_)) => vec![(pointer.to_owned(), data)],
+        (true, _) => {
+            return Err(JsonApiError::bad_document(
+                pointer,
+                "A to-many relationship expects a list of resource identifiers.",
+            ));
+        }
+        (false, _) => {
+            return Err(JsonApiError::bad_document(
+                pointer,
+                "A to-one relationship expects a resource identifier or null.",
+            ));
+        }
+    };
+    let related_type = relationship.inner.related_type();
+    let mut ids = Vec::with_capacity(identifiers.len());
+    for (at, identifier) in &identifiers {
+        let (Some(kind), Some(id)) = (
+            identifier.get("type").and_then(Value::as_str),
+            identifier.get("id").and_then(Value::as_str),
+        ) else {
+            return Err(JsonApiError::bad_document(
+                at.clone(),
+                "A resource identifier must have string type and id members.",
+            ));
+        };
+        if kind != related_type {
+            return Err(JsonApiError::from_errors(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                [crate::ErrorObject::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("The {name} relationship accepts {related_type} resources."),
+                )
+                .pointer(format!("{at}/type"))],
+            ));
+        }
+        ids.push(id.to_owned());
+    }
+    let missing = relationship.inner.missing(ids.clone()).await?;
+    if let Some(position) = ids.iter().position(|id| missing.contains(id)) {
+        return Err(JsonApiError::from_errors(
+            StatusCode::NOT_FOUND,
+            [crate::ErrorObject::new(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "The related resource {related_type} {} does not exist.",
+                    ids[position]
+                ),
+            )
+            .pointer(identifiers[position].0.clone())],
+        ));
+    }
+    Ok(ids)
 }
 
 /// Replace the request's input with the document's attributes and relationship ids alone, as
@@ -983,4 +1013,100 @@ async fn destroy<M: Resource>(
     authorize(M::authorize(Action::Destroy(&model), request)).await?;
     delete(model).await.map_err(write_error::<M>)?;
     Ok(JsonApiResponse::no_content())
+}
+
+/// The resource linkage document of `name` for the model with key `id`, as the relationship
+/// route answers it.
+async fn relationship_document<M: Resource>(
+    server: &Server,
+    relationship: &Relationship<M>,
+    mut model: M,
+    request: &Request,
+) -> Result<Map<String, Value>, JsonApiError> {
+    relationship
+        .inner
+        .load(std::slice::from_mut(&mut model))
+        .await?;
+    let mut document = Map::new();
+    document.insert(
+        "data".to_owned(),
+        relationship.inner.linkage(&model).unwrap_or(Value::Null),
+    );
+    if let Some(base) = server.base_url(request, 4) {
+        let (name, id) = (&relationship.name, M::META.key.get(&model));
+        let url = format!("{base}/{}/{id}", M::TYPE);
+        document.insert(
+            "links".to_owned(),
+            json!({ "self": format!("{url}/relationships/{name}"), "related": format!("{url}/{name}") }),
+        );
+    }
+    Ok(document)
+}
+
+async fn write_relationship<M: Resource>(
+    server: &Server,
+    id: &str,
+    name: &str,
+    request: &Request,
+    mode: Mode,
+) -> Result<JsonApiResponse, JsonApiError> {
+    let schema = schema::<M>();
+    let relationship = schema
+        .relationship_named(name)
+        .ok_or_else(JsonApiError::not_found)?;
+    require_media_type(request)?;
+    let parameters = single_parameters(request)?;
+    if !parameters.include.is_empty() {
+        return Err(JsonApiError::bad_parameter(
+            "include",
+            "Relationship routes do not support include.",
+        ));
+    }
+    relationship.inner.related_context(&parameters, None)?;
+    let model = find::<M>(id, request).await?;
+    let action = match mode {
+        Mode::Replace => Action::UpdateRelationship(&model, name),
+        Mode::Attach => Action::AttachRelationship(&model, name),
+        Mode::Detach => Action::DetachRelationship(&model, name),
+    };
+    authorize(M::authorize(action, request)).await?;
+    if !relationship.inner.writable() {
+        return Err(forbidden(format!(
+            "The {name} relationship cannot be modified."
+        )));
+    }
+    if mode != Mode::Replace && !relationship.inner.is_many() {
+        return Err(forbidden(format!(
+            "The {name} relationship is to-one: it can only be replaced."
+        )));
+    }
+    let document: Value = request
+        .json()
+        .map_err(|_| JsonApiError::bad_document("/", "The request body must be a JSON object."))?;
+    let data = document.get("data").ok_or_else(|| {
+        JsonApiError::bad_document("/", "The request document must have a data member.")
+    })?;
+    let ids = check_linkage(relationship, data, "/data").await?;
+    let written = laravel::db::transaction(async |_| {
+        relationship.inner.write(&model, mode, ids).await
+    })
+    .await?;
+    written.map_err(forbidden)?;
+    if mode != Mode::Replace {
+        return Ok(JsonApiResponse::no_content());
+    }
+    let model = base_query::<M>()
+        .filter(M::META.key.eq(M::META.key.get(&model).clone()))
+        .first()
+        .await?
+        .ok_or_else(JsonApiError::not_found)?;
+    let document = relationship_document(server, relationship, model, request).await?;
+    Ok(JsonApiResponse::ok(Value::Object(document)))
+}
+
+fn forbidden(detail: String) -> JsonApiError {
+    JsonApiError::from_errors(
+        StatusCode::FORBIDDEN,
+        [crate::ErrorObject::new(StatusCode::FORBIDDEN, detail)],
+    )
 }

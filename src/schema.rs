@@ -92,6 +92,15 @@ pub enum Action<'a, M> {
     ShowRelated(&'a M, &'a str),
     /// `GET /type/{id}/relationships/{relationship}`, with the relationship's name.
     ShowRelationship(&'a M, &'a str),
+    /// `PATCH /type/{id}/relationships/{relationship}`, which replaces the related resources,
+    /// with the relationship's name.
+    UpdateRelationship(&'a M, &'a str),
+    /// `POST /type/{id}/relationships/{relationship}`, which adds related resources to a to-many
+    /// relationship, with the relationship's name.
+    AttachRelationship(&'a M, &'a str),
+    /// `DELETE /type/{id}/relationships/{relationship}`, which removes related resources from a
+    /// to-many relationship, with the relationship's name.
+    DetachRelationship(&'a M, &'a str),
 }
 
 /// How column names become attribute names.
