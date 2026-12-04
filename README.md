@@ -231,10 +231,11 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   key, and to `NULL` for the rows it removes, as mass updates without hooks or events, on the
   rows of the relation. A relationship declared without one answers `403`, and so do
   `POST`/`DELETE` on a to-one relationship, removals that a non-`Option` column can't express,
-  and a `PATCH` of a to-many relationship that holds resources the related scope hides (it can't
-  be completely replaced). The document is checked like a write's relationship member (`422` for
-  another type, `404` for a resource that doesn't exist or the related scope hides; `DELETE`
-  ignores only the ones that no longer exist), on the connection the relation queries. The
+  a `PATCH` of a to-many relationship that holds resources the related scope hides (it can't be
+  completely replaced), and a `DELETE` of a linked resource that scope hides. The document is
+  checked like a write's relationship member (`422` for another type, `404` for a resource that
+  doesn't exist or the related scope hides; `DELETE` ignores the ones that no longer exist or
+  aren't linked), on the connection the relation queries. The
   resource is found through `Resource::scope`, each method is authorized with its own `Action`,
   and the write runs in a database transaction on the connection the resource was read from and
   the one its relation uses. `PATCH` answers `204` when the relationship holds exactly

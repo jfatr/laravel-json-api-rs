@@ -702,14 +702,10 @@ where
         keys: Vec<R::Key>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>> {
         Box::pin(async move {
-            if mode == Mode::Replace
-                && hides_links(
-                    (self.relation)(parent),
-                    R::scope(request, (self.relation)(parent))?,
-                )
-                .await?
+            if let Some(refusal) =
+                refuse_hidden(mode, &keys, request, (self.relation)(parent)).await?
             {
-                return Ok(Err(INCOMPLETE_REPLACE.to_owned()));
+                return Ok(Err(refusal.to_owned()));
             }
             // The relation's own rows (foreign key, filter, connection) that the request sees.
             let owned = R::scope(request, (self.relation)(parent))?;
@@ -784,6 +780,34 @@ struct ManyToManyWriter<F> {
 const INCOMPLETE_REPLACE: &str =
     "The relationship holds resources this request can't see, so it can't be completely replaced.";
 
+/// Why a removal of a resource that is linked but that the request can't see is refused:
+/// JSON:API 1.0 allows only removing it or `403`.
+const HIDDEN_REMOVAL: &str =
+    "The relationship holds a requested resource this request can't see, so it can't be removed.";
+
+/// Why the write must be refused before it starts, if it must: a replace of a relationship that
+/// holds resources the related scope hides can't be complete, and a removal of a requested
+/// resource that is linked but hidden can't happen. A hidden resource that isn't linked is
+/// already missing from the relationship, which a removal accepts. `linked` is the relation's
+/// query of the linked rows.
+async fn refuse_hidden<R: Resource>(
+    mode: Mode,
+    keys: &[R::Key],
+    request: &Request,
+    linked: Builder<R>,
+) -> laravel::Result<Option<&'static str>> {
+    let (refusal, linked) = match mode {
+        Mode::Replace => (INCOMPLETE_REPLACE, linked),
+        Mode::Detach if !keys.is_empty() => (
+            HIDDEN_REMOVAL,
+            linked.filter(R::META.key.is_in(keys.to_vec())),
+        ),
+        _ => return Ok(None),
+    };
+    let visible = R::scope(request, linked.clone())?;
+    Ok(hides_links(linked, visible).await?.then_some(refusal))
+}
+
 /// Whether the relation's query `all` returns rows that `visible`, the same query through the
 /// related scope, leaves out.
 async fn hides_links<R: Model>(all: Builder<R>, visible: Builder<R>) -> laravel::Result<bool> {
@@ -816,6 +840,9 @@ where
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>> {
         let relation = (self.relation)(parent);
         Box::pin(async move {
+            if let Some(refusal) = refuse_hidden(mode, &keys, request, relation.linked()).await? {
+                return Ok(Err(refusal.to_owned()));
+            }
             if mode == Mode::Detach {
                 if !keys.is_empty() {
                     relation.detach_keys(keys).await?;
@@ -824,9 +851,6 @@ where
             }
             if mode == Mode::Replace {
                 let visible = keys_in(R::scope(request, relation.linked())?).await?;
-                if keys_in(relation.linked()).await?.len() > visible.len() {
-                    return Ok(Err(INCOMPLETE_REPLACE.to_owned()));
-                }
                 let wanted: HashSet<String> = keys.iter().map(ToString::to_string).collect();
                 let removed: Vec<R::Key> = visible
                     .iter()

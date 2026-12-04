@@ -160,10 +160,25 @@ where
     S: FnOnce() -> F + Send + 'static,
     F: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
 {
+    application_with(migrations, seed, routes, |_, _| {})
+}
+
+/// [`application`], with `configure` run on the configuration, such as to add a connection.
+pub fn application_with<S, F>(
+    migrations: db::Migrations,
+    seed: S,
+    routes: impl FnOnce(&mut laravel::routing::Router) + 'static,
+    configure: impl FnOnce(&mut laravel::config::Config, &laravel::config::Env) + 'static,
+) -> Application
+where
+    S: FnOnce() -> F + Send + 'static,
+    F: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
+{
     Application::configure()
         .for_testing("./")
         .with_env("DB_CONNECTION", "sqlite")
         .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_config(configure)
         .with_migrations(migrations)
         .refresh_database()
         .seed(seed)

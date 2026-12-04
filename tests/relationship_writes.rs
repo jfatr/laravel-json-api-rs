@@ -61,6 +61,15 @@ impl Resource for Author {
             foreign_key = Article::author_id
         ))
     }
+
+    /// `x-author-db: secondary` reads authors from the `secondary` connection. Only the parent
+    /// picks it: the related articles follow it through the relation.
+    fn scope(request: &Request, query: db::Builder<Self>) -> laravel::Result<db::Builder<Self>> {
+        Ok(match request.header("x-author-db") {
+            Some("secondary") => query.connection("secondary"),
+            _ => query,
+        })
+    }
 }
 
 impl Resource for Article {
@@ -141,19 +150,49 @@ impl Resource for Note {
 db::migrations!(fn migrations = "tests/relationship_writes_migrations");
 
 fn app() -> Application {
-    common::application(migrations(), seed, |route| {
+    common::application_with(
+        migrations(),
+        seed,
+        routes,
+        |config: &mut laravel::config::Config, _: &laravel::config::Env| {
+            // One pooled connection keeps the in-memory database alive between queries.
+            let mut secondary = laravel::config::database::ConnectionConfig::new("sqlite::memory:");
+            secondary.max_connections = 1;
+            config
+                .database
+                .connections
+                .insert("secondary".into(), secondary);
+        },
+    )
+}
+
+fn routes(route: &mut laravel::routing::Router) {
+    {
         Server::new("/api").routes(route, |server| {
             server.resource::<Article>().update_relationships();
             server.resource::<Author>().update_relationships();
             server.resource::<Tag>();
             server.resource::<Note>().update_relationships();
         });
-    })
+    }
 }
 
 /// Authors 1 (Ann) and 2 (Bob); article 1 by Ann with tags 1 and 2 and note 1, article 2 with
 /// no author; tags 1 to 3.
+///
+/// The `secondary` connection holds other authors and articles: articles 1 and 2 by author 2,
+/// article 3 with no author, which a trigger keeps without one.
 async fn seed() -> laravel::Result<()> {
+    let secondary = db::connection("secondary")?;
+    for statement in [
+        "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        "CREATE TABLE articles (id INTEGER PRIMARY KEY, author_id INTEGER, editor_id INTEGER NOT NULL, title TEXT NOT NULL)",
+        "INSERT INTO authors (id, name) VALUES (1, 'Cid'), (2, 'Dee')",
+        "INSERT INTO articles (id, author_id, editor_id, title) VALUES (1, 2, 1, 'One'), (2, 2, 1, 'Two'), (3, NULL, 1, 'Three')",
+        "CREATE TRIGGER locked BEFORE UPDATE OF author_id ON articles WHEN NEW.id = 3 AND NEW.author_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'article 3 is locked'); END",
+    ] {
+        secondary.query(statement).statement().await?;
+    }
     for name in ["Ann", "Bob"] {
         create!(Author { name }).await?;
     }
@@ -223,15 +262,23 @@ async fn writes_respect_links_the_related_scope_hides() {
         .assert_status(403);
     app.assert_database_count("article_tag", 2).await;
 
-    // Removing it is a 404, as linking it is: it doesn't exist for the request.
+    // Removing it while it is linked is refused (JSON:API 1.0: remove it or 403); removing it
+    // from a resource it isn't linked to succeeds, since it is already missing there.
     app.delete("/api/articles/1/relationships/tags")
         .json(tags(&["1"]))
         .header("content-type", MEDIA_TYPE)
         .header("x-role", "admin")
         .header("x-hide-tag", "1")
         .await
-        .assert_status(404)
-        .assert_json_path("errors.0.source.pointer", "/data/0");
+        .assert_status(403);
+    app.delete("/api/articles/2/relationships/tags")
+        .json(tags(&["1"]))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-role", "admin")
+        .header("x-hide-tag", "1")
+        .await
+        .assert_status(204);
+    // Linking it is a 404: it doesn't exist for the request.
     app.post("/api/articles/2/relationships/tags")
         .json(tags(&["1"]))
         .header("content-type", MEDIA_TYPE)
@@ -511,4 +558,49 @@ async fn relationship_documents_are_checked() {
         .json(tags(&["3"]))
         .await
         .assert_status(415);
+}
+
+#[tokio::test]
+async fn writes_run_on_the_connection_the_resource_was_read_from() {
+    // The related rows are checked and written on the parent's connection, not the default one.
+    let app = app();
+    app.post("/api/authors/1/relationships/articles")
+        .json(json!({ "data": [{ "type": "articles", "id": "2" }] }))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-author-db", "secondary")
+        .await
+        .assert_status(204);
+    app.assert_database_has("articles", json!({ "id": 2, "author_id": 1 }))
+        .connection("secondary")
+        .await;
+    app.assert_database_has("articles", json!({ "id": 2, "author_id": null }))
+        .await;
+
+    // The answer is read back there too: on the default connection author 1 owns article 1.
+    let app = self::app();
+    app.patch("/api/authors/1/relationships/articles")
+        .json(json!({ "data": [{ "type": "articles", "id": "2" }] }))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-author-db", "secondary")
+        .await
+        .assert_status(204);
+    app.assert_database_has("articles", json!({ "id": 1, "author_id": 1 }))
+        .await;
+}
+
+#[tokio::test]
+async fn a_failed_write_rolls_back_on_the_connection_it_ran_on() {
+    // Articles 1 and 2 are released, then assigning article 3 fails: the release is undone.
+    let app = app();
+    app.patch("/api/authors/2/relationships/articles")
+        .json(json!({ "data": [{ "type": "articles", "id": "3" }] }))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-author-db", "secondary")
+        .await
+        .assert_status(500);
+    for id in [1, 2] {
+        app.assert_database_has("articles", json!({ "id": id, "author_id": 2 }))
+            .connection("secondary")
+            .await;
+    }
 }

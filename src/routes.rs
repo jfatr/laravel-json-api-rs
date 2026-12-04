@@ -383,8 +383,9 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// `#[belongs_to_many]` one ([`belongs_to_many!`](crate::belongs_to_many)). Any other
     /// answers `403`, and so do `POST` and `DELETE` on a to-one relationship, and a `PATCH` of a
     /// to-many relationship that holds resources the related type's [`Resource::scope`] hides
-    /// (it can't be completely replaced). The related resources must exist and be visible
-    /// through that scope (`404`), except that `DELETE` ignores the ones that no longer exist.
+    /// (it can't be completely replaced), and a `DELETE` of a resource that scope hides while it
+    /// is linked. The related resources must exist and be visible through that scope (`404`),
+    /// except for `DELETE`, which ignores the ones that no longer exist or aren't linked.
     ///
     /// `PATCH` answers `204` when the relationship ends up holding exactly the requested
     /// resources, and `200` with the new linkage otherwise; `POST` and `DELETE` answer `204`.
@@ -794,7 +795,7 @@ async fn check_relationships<M: Resource>(
 /// identifier or null for a to-one relationship, a list for a to-many one, of the related type
 /// (`422`), each naming a resource the request can see (`404`), looked up where the relation of
 /// `parent` queries. Unless `must_exist`, an id whose row doesn't exist at all is left out
-/// instead. Returns their ids.
+/// instead, and one the related scope hides is kept for the writer to judge. Returns their ids.
 async fn check_linkage<M: Resource>(
     relationship: &Relationship<M>,
     data: &Value,
@@ -849,25 +850,20 @@ async fn check_linkage<M: Resource>(
         }
         ids.push(id.to_owned());
     }
+    if !must_exist {
+        // Removing a resource that is already gone succeeds (JSON:API 1.0 §Deleting from to-many).
+        // One the related scope hides goes on to the writer, which removes it only if it isn't
+        // linked and refuses otherwise.
+        let absent = relationship
+            .inner
+            .missing(ids.clone(), None, parent)
+            .await?;
+        return Ok(ids.into_iter().filter(|id| !absent.contains(id)).collect());
+    }
     let missing = relationship
         .inner
         .missing(ids.clone(), Some(request), parent)
         .await?;
-    // Removing a resource that is already gone succeeds (JSON:API 1.0 §Deleting from to-many); one
-    // the related scope hides is still a 404.
-    let (missing, absent) = if must_exist || missing.is_empty() {
-        (missing, Vec::new())
-    } else {
-        let absent = relationship
-            .inner
-            .missing(missing.clone(), None, parent)
-            .await?;
-        let hidden = missing
-            .into_iter()
-            .filter(|id| !absent.contains(id))
-            .collect();
-        (hidden, absent)
-    };
     if let Some(position) = ids.iter().position(|id| missing.contains(id)) {
         return Err(JsonApiError::from_errors(
             StatusCode::NOT_FOUND,
@@ -881,7 +877,7 @@ async fn check_linkage<M: Resource>(
             .pointer(identifiers[position].0.clone())],
         ));
     }
-    Ok(ids.into_iter().filter(|id| !absent.contains(id)).collect())
+    Ok(ids)
 }
 
 /// Replace the request's input with the document's attributes and relationship ids alone, as
@@ -1168,6 +1164,11 @@ async fn write_relationship<M: Resource>(
     written.map_err(forbidden)?;
     if mode != Mode::Replace {
         return Ok(JsonApiResponse::no_content());
+    }
+    // The answer must show what was just written: the framework sends this request's later
+    // reads on these connections to the writer, not to a read replica that may lag.
+    for name in &connections {
+        connection(name.as_deref())?.use_write_connection_when_reading(true);
     }
     // Read the row back on the connection it was written to, so the answer shows what was stored.
     let model = query_on::<M>(connection_of(&model))
