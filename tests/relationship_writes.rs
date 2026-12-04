@@ -170,7 +170,10 @@ async fn seed() -> laravel::Result<()> {
     for name in ["a", "b", "c"] {
         create!(Tag { name }).await?;
     }
-    let article = Article::query().find(1).await?;
+    let article = Article::query()
+        .find(1)
+        .await?
+        .expect("article 1 was just created");
     article.tags().attach([1_i64, 2]).await?;
     create!(Note {
         article_id: 1,
@@ -383,8 +386,8 @@ async fn has_many_rows_with_a_required_foreign_key_cannot_be_removed() {
         .header("content-type", MEDIA_TYPE)
         .await
         .assert_status(403);
-    app.patch("/api/articles/2/relationships/notes")
-        .json(json!({ "data": [{ "type": "notes", "id": "1" }] }))
+    app.patch("/api/articles/1/relationships/notes")
+        .json(json!({ "data": [] }))
         .header("content-type", MEDIA_TYPE)
         .await
         .assert_status(403);
@@ -430,11 +433,19 @@ async fn relationship_documents_are_checked() {
     let app = app();
     let cases = [
         // A related identifier of another type.
-        (tags(&["1"]).to_string().replace("tags", "authors"), 422, "/data/0/type"),
+        (
+            tags(&["1"]).to_string().replace("tags", "authors"),
+            422,
+            "/data/0/type",
+        ),
         // A related resource that doesn't exist.
         (tags(&["1", "9"]).to_string(), 404, "/data/1"),
         // A to-many relationship needs a list.
-        (json!({ "data": { "type": "tags", "id": "1" } }).to_string(), 400, "/data"),
+        (
+            json!({ "data": { "type": "tags", "id": "1" } }).to_string(),
+            400,
+            "/data",
+        ),
         (json!({ "meta": {} }).to_string(), 400, "/"),
     ];
     for (body, status, pointer) in cases {

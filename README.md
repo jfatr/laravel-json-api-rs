@@ -20,10 +20,12 @@ requirement, so it combines with any 0.2.x application.
 ## Example
 
 ```rust,ignore
-use laravel::model::{BelongsTo, HasMany, model};
+use laravel::model::{BelongsTo, BelongsToMany, HasMany, model};
 use laravel::routing::Router;
 use laravel::validation::Sometimes;
-use laravel_json_api::{Action, Filter, PagePagination, RenameAll, Resource, Schema, Server, to_many, to_one};
+use laravel_json_api::{
+    Action, Filter, PagePagination, RenameAll, Resource, Schema, Server, belongs_to_many, to_many, to_one,
+};
 
 #[model]
 pub struct Post {
@@ -36,6 +38,8 @@ pub struct Post {
     pub user: BelongsTo<User>,
     #[has_many]
     pub comments: HasMany<Comment>,
+    #[belongs_to_many]
+    pub tags: BelongsToMany<Tag>,
 }
 
 impl Resource for Post {
@@ -47,8 +51,12 @@ impl Resource for Post {
             .serde_rename_all(RenameAll::None) // the struct has no #[serde(rename_all)]
             .hidden(["user_id"])
             .attribute("excerpt", |post: &Post| post.title.chars().take(20).collect::<String>().into())
-            .relationship(to_one!("author", Post::user))
-            .relationship(to_many!("comments", Post::comments))
+            // A declared foreign key makes a relationship writable through
+            // `PATCH/POST/DELETE /posts/{id}/relationships/{name}`; a `belongs_to` one also gets
+            // its linkage from the column without loading the relation.
+            .relationship(to_one!("author", Post::user, foreign_key = Post::user_id))
+            .relationship(to_many!("comments", Post::comments, foreign_key = Comment::post_id))
+            .relationship(belongs_to_many!("tags", Post::tags))
             .filter(Filter::where_id_in())
             .filter(Filter::where_("published", Post::published))
             .filter(Filter::where_has("author", Post::user))
@@ -62,6 +70,9 @@ impl Resource for Post {
     async fn authorize(action: Action<'_, Self>, request: &laravel::http::Request) -> laravel::Result<bool> {
         Ok(match action {
             Action::Store | Action::Update(_) | Action::Destroy(_) => request.header("x-role") == Some("admin"),
+            Action::UpdateRelationship(_, "tags")
+            | Action::AttachRelationship(_, "tags")
+            | Action::DetachRelationship(_, "tags") => request.header("x-role") == Some("editor"),
             _ => true,
         })
     }
@@ -101,9 +112,15 @@ pub struct UpdatePost {
 
 pub fn routes(route: &mut Router) {
     Server::new("/api/v1").routes(route, |server| {
-        server.resource::<Post>().store::<StorePost>().update::<UpdatePost>().destroy();
+        server
+            .resource::<Post>()
+            .store::<StorePost>()
+            .update::<UpdatePost>()
+            .destroy()
+            .update_relationships();
         server.resource::<User>();
         server.resource::<Comment>();
+        server.resource::<Tag>();
     });
 }
 ```
@@ -119,6 +136,9 @@ That registers, under `/api/v1`:
 | `POST /posts` | store (opt-in with `store` or `store_with`) |
 | `PATCH /posts/{id}` | update (opt-in with `update` or `update_with`) |
 | `DELETE /posts/{id}` | destroy (opt-in with `destroy` or `destroy_with`) |
+| `PATCH /posts/{id}/relationships/{relationship}` | replace the related resources, `200` with the new linkage (opt-in with `update_relationships`) |
+| `POST /posts/{id}/relationships/{relationship}` | add to a to-many relationship, `204` (opt-in with `update_relationships`) |
+| `DELETE /posts/{id}/relationships/{relationship}` | remove from a to-many relationship, `204` (opt-in with `update_relationships`) |
 
 ```http
 GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCount&filter[published]=true&page[size]=2
@@ -195,6 +215,19 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   `409`, a client-generated id a `403`, a relationship member the schema doesn't declare a `400`,
   a related identifier of another type a `422` and one that names no resource a `404`, as the
   fork's spec validators do.
+- **Relationship writes** (`update_relationships`) follow JSON:API 1.0 §Updating Relationships
+  and the PHP package's `UpdateRelationship`, `AttachRelationship` and `DetachRelationship`
+  actions. laravel-rust doesn't publish a relation's foreign key, so a relationship says how it
+  is written: `belongs_to_many!` writes the join table through the relation's `sync`, `attach`
+  (which skips resources already linked) and `detach`; `to_one!(.., foreign_key = Post::user_id)`
+  sets the parent's column, to `NULL` for `null` when it is an `Option`; `to_many!(..,
+  foreign_key = Comment::post_id)` sets the related rows' column to the parent's id, and to
+  `NULL` for the rows it removes. A relationship declared without one answers `403`, and so do
+  `POST`/`DELETE` on a to-one relationship and removals that a non-`Option` column can't
+  express. The document is checked like a write's relationship member (`422` for another type,
+  `404` for a missing resource), the resource is found through `Resource::scope`, each method is
+  authorized with its own `Action`, and the write runs in a database transaction. A resource
+  without `update_relationships` answers `405` on these routes.
 - **Single-resource routes** (show, related, relationship, store, update, destroy) reject `sort`
   and `page` with a `400`; only the index sorts and paginates.
 - **Query parameter names** follow JSON:API 1.0: names made only of a-z are reserved for the
@@ -222,9 +255,9 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Authorizers per action, including related/relationship reads | ✓ | ✓ (`Resource::authorize`) |
 | `indexQuery` / `relatableQuery` scoping | ✓ | Partial: `Resource::scope` applies to every lookup of the type, not yet to included or related resources |
 | Store / update / destroy with validation and `source.pointer` | ✓ | ✓ |
-| Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | — (`405`) |
+| Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | ✓ (`update_relationships`; `belongs_to_many!`, or a declared `foreign_key` for `belongs_to` and `has_many`) |
 | Related identifiers in a request document checked for type (`422`) and existence (`404`) | ✓ | ✓ |
-| Linkage of an unloaded `belongs_to` from its foreign key | ✓ | — (linkage only when loaded) |
+| Linkage of an unloaded `belongs_to` from its foreign key | ✓ | ✓ with a declared `foreign_key` (otherwise linkage only when loaded) |
 | `withCount` / countable relationships, meta per resource | ✓ | — |
 | Polymorphic (`morph_to`) relationships | ✓ | — |
 | Content negotiation (`415` with media type parameters, `406` on `Accept`) | ✓ | ✓ |
