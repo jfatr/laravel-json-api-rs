@@ -271,7 +271,8 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   `hidden(fn($request))` has no equivalent yet.
 - **Scoping related resources**: `Resource::scope` constrains the primary resources and, like
   `relatableQuery`, every related resource of its type that an include, a related route or a
-  relationship route loads, so an include never shows a row the scope hides (another tenant's).
+  relationship route loads, so an include never shows a row the scope hides (another tenant's),
+  and a write that links one answers `404`, as for a resource that doesn't exist.
   A to-many relationship loads only what the scope keeps; a to-one relationship is loaded and
   then checked against the scope with one more query, so a `BelongsTo<Post>` that can't be empty
   still loads, and a hidden post reads as `null` linkage and is left out of `included`. The scope
@@ -294,7 +295,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | `indexQuery` / `relatableQuery` scoping | ✓ | ✓ `Resource::scope` applies to every lookup of the type, included and related resources too; no per-relationship hook |
 | Store / update / destroy with validation and `source.pointer` | ✓ | ✓ |
 | Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | ✓ (`update_relationships`; `belongs_to_many!`, or a declared `foreign_key` for `belongs_to`, with `owner_key` when the relation has one, and `has_many`, with `local_key` when the relation has one) |
-| Related identifiers in a request document checked for type (`422`) and existence (`404`) | ✓ | ✓ |
+| Related identifiers in a request document checked for type (`422`) and existence (`404`) | ✓ | ✓ (existence under the related type's `Resource::scope`) |
 | Linkage of an unloaded `belongs_to` from its foreign key | ✓ | ✓ with a declared `foreign_key` that holds the related key (otherwise, and with `owner_key`, linkage only when loaded) |
 | `withCount` / countable relationships, meta per resource | ✓ | — |
 | Polymorphic (`morph_to`) relationships | ✓ | — |

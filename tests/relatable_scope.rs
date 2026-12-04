@@ -1,6 +1,7 @@
 //! Related resources follow their type's `Resource::scope`, as laravel-json-api's
 //! `relatableQuery` does: an include, a related route or a relationship route never shows a
-//! resource the scope hides. `Post::scope` keeps the posts of the user in `x-tenant`.
+//! resource the scope hides, and a write can't link one. `Post::scope` keeps the posts of the
+//! user in `x-tenant`.
 
 mod common;
 use common::*;
@@ -137,4 +138,74 @@ async fn relationship_routes_hide_scoped_out_resources() {
         .await
         .assert_ok()
         .assert_json_path("data", json!({ "type": "posts", "id": "3" }));
+}
+
+/// `POST /comments`: a body and the ids of its post and author.
+#[laravel::input(fills = Comment)]
+#[validate(anyone)]
+struct StoreComment {
+    #[validate(required)]
+    pub body: String,
+    #[validate(required)]
+    #[fill(column = "post_id")]
+    pub post: i64,
+    #[validate(required)]
+    #[fill(column = "user_id")]
+    pub author: i64,
+}
+
+fn app_with_comment_store() -> laravel::Application {
+    laravel::Application::configure()
+        .for_testing("./")
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_migrations(migrations())
+        .refresh_database()
+        .seed(seed)
+        .with_providers(|providers| {
+            providers.add(laravel_json_api::service_provider());
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route| {
+                laravel_json_api::Server::new("/api/v1").routes(route, |server| {
+                    server.resource::<Post>();
+                    server.resource::<User>();
+                    server.resource::<Comment>().store::<StoreComment>();
+                });
+            });
+        })
+        .create()
+}
+
+fn new_comment(post: &str) -> Value {
+    json!({
+        "data": {
+            "type": "comments",
+            "attributes": { "body": "Mine" },
+            "relationships": {
+                "post": { "data": { "type": "posts", "id": post } },
+                "author": { "data": { "type": "users", "id": "1" } }
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_write_cannot_link_a_scoped_out_resource() {
+    let app = app_with_comment_store();
+    app.post("/api/v1/comments")
+        .json(new_comment("3"))
+        .header("content-type", "application/vnd.api+json")
+        .header("x-tenant", "1")
+        .await
+        .assert_status(404)
+        .assert_json_path("errors.0.source.pointer", "/data/relationships/post/data");
+    app.assert_database_count("comments", 3).await;
+    app.post("/api/v1/comments")
+        .json(new_comment("3"))
+        .header("content-type", "application/vnd.api+json")
+        .header("x-tenant", "2")
+        .await
+        .assert_status(201)
+        .assert_json_path("data.id", "4");
 }

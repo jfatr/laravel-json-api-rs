@@ -191,7 +191,7 @@ where
         .create()
 }
 
-async fn seed() -> laravel::Result<()> {
+pub async fn seed() -> laravel::Result<()> {
     for (name, email) in [("Ann", "ann@example.com"), ("Bob", "bob@example.com")] {
         create!(User { name, email }).await?;
     }

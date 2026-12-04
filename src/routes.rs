@@ -687,7 +687,7 @@ fn require_media_type(request: &Request) -> Result<(), JsonApiError> {
 
 /// Check the request document's `data` member: a resource object of type `M`, whose id is
 /// `id` for an update and absent for a create, and whose relationship members hold identifiers
-/// of the related type that name existing resources.
+/// of the related type that name existing resources the related type's scope keeps.
 async fn check_document<M: Resource>(
     request: &Request,
     id: Option<&str>,
@@ -769,7 +769,8 @@ async fn check_document<M: Resource>(
 /// Check each relationship member: the schema declares it (exact name, as the PHP fork's
 /// `RelationshipsValidator` does), and its `data` holds resource identifiers (one or null for a
 /// to-one relationship, a list for a to-many one) of the related type, which name existing
-/// resources.
+/// resources that the related type's [`Resource::scope`] keeps for the request: a resource the
+/// scope hides, such as another tenant's, does not exist for it.
 async fn check_relationships<M: Resource>(
     relationships: &Map<String, Value>,
     request: &Request,
