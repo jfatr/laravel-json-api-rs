@@ -146,6 +146,42 @@ impl JsonApiResponse {
         }
     }
 
+    /// A `200 OK` whose document has only top-level `meta`, like `MetaResponse::make($meta)` in
+    /// laravel-json-api.
+    pub fn meta(meta: Map<String, Value>) -> Self {
+        Self::ok(json!({ "meta": meta }))
+    }
+
+    /// Adds members to the document's top-level `meta`, replacing those of the same name, like
+    /// `withMeta($meta)` in laravel-json-api. Does nothing on a response without a document.
+    #[must_use]
+    pub fn with_meta(self, meta: Map<String, Value>) -> Self {
+        self.merge("meta", meta)
+    }
+
+    /// Adds members to the document's top-level `links`, replacing those of the same name, like
+    /// `withLinks($links)` in laravel-json-api. Does nothing on a response without a document.
+    #[must_use]
+    pub fn with_links(self, links: Map<String, Value>) -> Self {
+        self.merge("links", links)
+    }
+
+    fn merge(mut self, member: &str, values: Map<String, Value>) -> Self {
+        if values.is_empty() {
+            return self;
+        }
+        if let Some(Value::Object(document)) = &mut self.document {
+            let target = document
+                .entry(member)
+                .or_insert_with(|| Value::Object(Map::new()));
+            match target {
+                Value::Object(existing) => existing.extend(values),
+                other => *other = Value::Object(values),
+            }
+        }
+        self
+    }
+
     /// Sets the `Location` header, as a `201 Created` does.
     #[must_use]
     pub fn location(mut self, location: impl Into<String>) -> Self {

@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod action;
 mod document;
 mod encoder;
 mod error;
@@ -13,6 +14,7 @@ mod routes;
 mod schema;
 mod sort;
 
+pub use action::ActionRequest;
 pub use document::{
     Included, JSON_API_VERSION, JsonApiResponse, MEDIA_TYPE, ResourceObject, identifier,
 };

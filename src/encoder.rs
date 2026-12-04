@@ -19,7 +19,7 @@ pub(crate) async fn load<M: Resource>(
     models: &mut [M],
     tree: &IncludeTree,
     request: &Request,
-    context: &Context,
+    context: &Context<'_>,
 ) -> laravel::Result<()> {
     let schema = schema::<M>();
     let named: HashSet<&str> = tree.children().map(|(name, _)| name).collect();
@@ -108,7 +108,7 @@ pub(crate) async fn include<M: Resource>(
     models: &[M],
     tree: &IncludeTree,
     request: &Request,
-    context: &Context,
+    context: &Context<'_>,
     included: &mut Included,
 ) -> laravel::Result<()> {
     let schema = schema::<M>();
@@ -128,7 +128,7 @@ pub(crate) async fn compound<M: Resource>(
     mut models: Vec<M>,
     tree: &IncludeTree,
     request: &Request,
-    context: &Context,
+    context: &Context<'_>,
 ) -> laravel::Result<(Vec<Value>, Vec<Value>)> {
     load(&mut models, tree, request, context).await?;
     let schema = schema::<M>();

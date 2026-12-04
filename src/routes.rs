@@ -1,5 +1,6 @@
 //! Servers and the resource routes they register on the framework's router.
 
+use crate::action::ActionRequest;
 use crate::document::{JsonApiResponse, MEDIA_TYPE};
 use crate::encoder;
 use crate::error::JsonApiError;
@@ -14,7 +15,7 @@ use crate::schema::{
 };
 use laravel::axum::extract::Request as HttpRequest;
 use laravel::db::Builder;
-use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
+use laravel::http::{IntoResponse, Method, Request, Response, StatusCode, header};
 use laravel::model::{CreateBuilder, Fill, UpdateBuilder};
 use laravel::routing::{Params, Router};
 use laravel::validation::{InvalidInput, ValidatesRequest};
@@ -140,6 +141,7 @@ impl Resources<'_> {
             router: &mut *self.router,
             server: Arc::clone(&self.server),
             writes: Arc::new(Writes::default()),
+            actions_prefix: DEFAULT_ACTIONS_PREFIX.to_owned(),
             model: PhantomData,
         }
     }
@@ -257,6 +259,7 @@ pub struct ResourceRoutes<'r, M> {
     router: &'r mut Router,
     server: Arc<Server>,
     writes: Arc<Writes>,
+    actions_prefix: String,
     model: PhantomData<fn() -> M>,
 }
 
@@ -268,12 +271,21 @@ struct Writes {
     also: Vec<String>,
 }
 
+/// The path segment custom actions live under, as laravel-json-api's documentation registers
+/// them with `->actions('-actions', ..)`.
+const DEFAULT_ACTIONS_PREFIX: &str = "-actions";
+
+type ActionFn = Arc<dyn Fn(ActionRequest) -> ActionFuture + Send + Sync>;
+type ActionWithIdFn<M> = Arc<dyn Fn(ActionRequest, M) -> ActionFuture + Send + Sync>;
+type ActionFuture = BoxFuture<'static, Result<JsonApiResponse, JsonApiError>>;
+
 impl<M> fmt::Debug for ResourceRoutes<'_, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResourceRoutes")
             .field("server", &self.server)
             .field("stores_on", &self.writes.stores_on)
             .field("writes_on", &self.writes.also)
+            .field("actions_prefix", &self.actions_prefix)
             .finish_non_exhaustive()
     }
 }
@@ -498,6 +510,120 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     }
 }
 
+impl<M: Resource> ResourceRoutes<'_, M> {
+    /// Change the path segment that the custom actions registered after it live under,
+    /// `-actions` by default (`/posts/-actions/search`), as `->actions($prefix, ..)` does in
+    /// laravel-json-api. An empty prefix puts them right below the resource (`/posts/search`),
+    /// where an action with an id shadows a relationship of the same name.
+    #[must_use]
+    pub fn actions_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.actions_prefix = prefix.into().trim_matches('/').to_owned();
+        self
+    }
+
+    /// Register a custom action on the resource type: `method /type/-actions/{uri}`, like
+    /// `$actions->post('search')` in laravel-json-api. `uri` is one or more literal path
+    /// segments, such as `search`.
+    ///
+    /// The route negotiates the content type, reads the body and checks the query parameter
+    /// names as the built-in routes do, and every error is a JSON:API error document. The
+    /// handler authorizes the request itself and answers with a [`JsonApiResponse`], such as
+    /// [`JsonApiResponse::collection`].
+    ///
+    /// ```ignore
+    /// server.resource::<Post>().action(Method::GET, "published", |request: ActionRequest| async move {
+    ///     let posts = Post::query().filter(Post::published.eq(true)).get().await?;
+    ///     JsonApiResponse::collection(&request, posts).await
+    /// });
+    /// ```
+    #[allow(clippy::return_self_not_must_use)]
+    pub fn action<F, Fut>(self, method: Method, uri: &str, handler: F) -> Self
+    where
+        F: Fn(ActionRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<JsonApiResponse, JsonApiError>> + Send + 'static,
+    {
+        let handler: ActionFn = Arc::new(move |request| Box::pin(handler(request)));
+        let (path, segments) = self.action_path(false, uri);
+        self.router.on(
+            &[method],
+            &path,
+            with_server1(Arc::clone(&self.server), move |server, request: Request| {
+                let handler = Arc::clone(&handler);
+                async move {
+                    let request = action_request(&server, request, segments)?;
+                    handler(request).await
+                }
+            }),
+        );
+        self
+    }
+
+    /// Register a custom action on one resource: `method /type/{id}/-actions/{uri}`, like
+    /// `$actions->withId()->post('publish')` in laravel-json-api. The handler receives the
+    /// model, found through [`Resource::scope`] as the show route finds it: an id that names no
+    /// resource the request may see is a `404` before the handler runs.
+    ///
+    /// ```ignore
+    /// server.resource::<Post>().action_with_id(Method::POST, "publish", |request: ActionRequest, mut post: Post| async move {
+    ///     post.published = true;
+    ///     post.save().await?;
+    ///     JsonApiResponse::resource(&request, post).await
+    /// });
+    /// ```
+    #[allow(clippy::return_self_not_must_use)]
+    pub fn action_with_id<F, Fut>(self, method: Method, uri: &str, handler: F) -> Self
+    where
+        F: Fn(ActionRequest, M) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<JsonApiResponse, JsonApiError>> + Send + 'static,
+    {
+        let handler: ActionWithIdFn<M> =
+            Arc::new(move |request, model| Box::pin(handler(request, model)));
+        let (path, segments) = self.action_path(true, uri);
+        self.router.on(
+            &[method],
+            &path,
+            with_server(
+                Arc::clone(&self.server),
+                move |server, Params(id): Params<String>, request: Request| {
+                    let handler = Arc::clone(&handler);
+                    async move {
+                        let model = find::<M>(&id, &request).await?;
+                        let request = action_request(&server, request, segments)?;
+                        handler(request, model).await
+                    }
+                },
+            ),
+        );
+        self
+    }
+
+    /// The route path of an action and how many segments it adds after the server's base.
+    fn action_path(&self, with_id: bool, uri: &str) -> (String, usize) {
+        let mut segments = vec![M::TYPE];
+        if with_id {
+            segments.push("{id}");
+        }
+        segments.extend(
+            [self.actions_prefix.as_str(), uri]
+                .into_iter()
+                .flat_map(|part| part.split('/'))
+                .filter(|segment| !segment.is_empty()),
+        );
+        (format!("/{}", segments.join("/")), segments.len())
+    }
+}
+
+/// The request of a custom action, with its query parameters checked.
+fn action_request(
+    server: &Server,
+    request: Request,
+    segments: usize,
+) -> Result<ActionRequest, JsonApiError> {
+    let parameters = parameters(&request)?;
+    let base_url = server.base_url(&request, segments);
+    Ok(ActionRequest::new(request, parameters, base_url))
+}
+
 async fn authorize(
     allowed: impl Future<Output = laravel::Result<bool>>,
 ) -> Result<(), JsonApiError> {
@@ -541,7 +667,7 @@ async fn find<M: Resource>(id: &str, request: &Request) -> Result<M, JsonApiErro
         .ok_or_else(JsonApiError::not_found)
 }
 
-fn document(data: Value, included: Vec<Value>) -> Map<String, Value> {
+pub(crate) fn document(data: Value, included: Vec<Value>) -> Map<String, Value> {
     let mut document = Map::new();
     document.insert("data".to_owned(), data);
     if !included.is_empty() {
@@ -555,7 +681,8 @@ async fn index<M: Resource>(
     request: &Request,
 ) -> Result<JsonApiResponse, JsonApiError> {
     let parameters = parameters(request)?;
-    let (context, tree) = Context::for_request::<M>(&parameters, server.base_url(request, 1))?;
+    let (context, tree) =
+        Context::for_request::<M>(request, &parameters, server.base_url(request, 1))?;
     authorize(M::authorize(Action::Index, request)).await?;
     let schema = schema::<M>();
 
@@ -911,7 +1038,8 @@ async fn show<M: Resource>(
     request: &Request,
 ) -> Result<JsonApiResponse, JsonApiError> {
     let parameters = single_parameters(request)?;
-    let (context, tree) = Context::for_request::<M>(&parameters, server.base_url(request, 2))?;
+    let (context, tree) =
+        Context::for_request::<M>(request, &parameters, server.base_url(request, 2))?;
     let model = find::<M>(id, request).await?;
     authorize(M::authorize(Action::Show(&model), request)).await?;
     let (data, included) = encoder::compound(vec![model], &tree, request, &context).await?;
@@ -930,9 +1058,10 @@ async fn show_related<M: Resource>(
         .relationship_named(name)
         .ok_or_else(JsonApiError::not_found)?;
     let parameters = single_parameters(request)?;
-    let (context, tree) = relationship
-        .inner
-        .related_context(&parameters, server.base_url(request, 3))?;
+    let (context, tree) =
+        relationship
+            .inner
+            .related_context(request, &parameters, server.base_url(request, 3))?;
     let mut model = find::<M>(id, request).await?;
     authorize(M::authorize(Action::ShowRelated(&model, name), request)).await?;
     relationship
@@ -971,7 +1100,7 @@ async fn show_relationship<M: Resource>(
     }
     // Validates `fields`, though this route answers resource identifiers, and records the
     // related resources the related type's scope hides.
-    let (context, _) = relationship.inner.related_context(&parameters, None)?;
+    let (context, _) = relationship.inner.related_context(request, &parameters, None)?;
     let model = find::<M>(id, request).await?;
     authorize(M::authorize(
         Action::ShowRelationship(&model, name),
@@ -1308,7 +1437,7 @@ fn write_error<M: Resource>(error: laravel::Error) -> JsonApiError {
 async fn single<M: Resource>(
     model: M,
     request: &Request,
-    context: &Context,
+    context: &Context<'_>,
     tree: &IncludeTree,
 ) -> Result<Map<String, Value>, JsonApiError> {
     let (data, included) = encoder::compound(vec![model], tree, request, context).await?;
@@ -1329,8 +1458,8 @@ where
 {
     require_media_type(&request)?;
     // Validated before anything is written: a bad include must not answer 400 after a create.
-    let (context, tree) =
-        Context::for_request::<M>(&single_parameters(&request)?, server.base_url(&request, 1))?;
+    let parameters = single_parameters(&request)?;
+    Context::for_request::<M>(&request, &parameters, None)?;
     authorize(M::authorize(Action::Store, &request)).await?;
     if let Some(name) = writes.stores_on.as_deref() {
         // The `Location` and the resource's links name it where the type's routes read it.
@@ -1354,6 +1483,8 @@ where
             M::TYPE,
             key_of(&model)
         );
+        let (context, tree) =
+            Context::for_request::<M>(&request, &parameters, server.base_url(&request, 1))?;
         Ok((location, single(model, &request, &context, &tree).await?))
     })
     .await?;
@@ -1374,8 +1505,8 @@ where
     I: DeserializeOwned + ValidatesRequest + Send,
 {
     require_media_type(&request)?;
-    let (context, tree) =
-        Context::for_request::<M>(&single_parameters(&request)?, server.base_url(&request, 2))?;
+    let parameters = single_parameters(&request)?;
+    Context::for_request::<M>(&request, &parameters, None)?;
     let model = find::<M>(id, &request).await?;
     authorize(M::authorize(Action::Update(&model), &request)).await?;
     let connection = connection_of(&model).map(str::to_owned);
@@ -1384,6 +1515,8 @@ where
     let input = validate::<M, I>(&request).await?;
     let document = in_transaction(connection.as_deref(), &writes.also, async {
         let model = update(model, input).await.map_err(write_error::<M>)?;
+        let (context, tree) =
+            Context::for_request::<M>(&request, &parameters, server.base_url(&request, 2))?;
         single(model, &request, &context, &tree).await
     })
     .await?;
@@ -1511,7 +1644,7 @@ async fn relationship_document<M: Resource>(
     relationship: &Relationship<M>,
     mut model: M,
     request: &Request,
-    context: &Context,
+    context: &Context<'_>,
 ) -> laravel::Result<Map<String, Value>> {
     relationship
         .load_alone(std::slice::from_mut(&mut model), request, context)
@@ -1554,7 +1687,7 @@ async fn write_relationship<M: Resource>(
             "Relationship routes do not support include.",
         ));
     }
-    let (context, _) = relationship.inner.related_context(&parameters, None)?;
+    let (context, _) = relationship.inner.related_context(request, &parameters, None)?;
     let mut model = find::<M>(id, request).await?;
     let action = match mode {
         Mode::Replace => Action::UpdateRelationship(&model, name),

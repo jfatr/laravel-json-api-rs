@@ -75,7 +75,7 @@ impl<M> Relationship<M> {
         &self,
         models: &mut [M],
         request: &Request,
-        context: &Context,
+        context: &Context<'_>,
     ) -> laravel::Result<()> {
         let hidden = self
             .inner
@@ -339,7 +339,7 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     /// The resource linkage of a model that holds the relation `name`, without the related
     /// resources the request's scope hides: `null` for a to-one relation whose resource the scope
     /// hid as it loaded, `None` when it isn't loaded.
-    fn linkage(&self, model: &M, name: &str, context: &Context) -> Option<Value>;
+    fn linkage(&self, model: &M, name: &str, context: &Context<'_>) -> Option<Value>;
 
     /// Load the relation `name` into every model under the related type's scope for the
     /// request. A to-many relation loads only what the scope keeps, with one query. A to-one
@@ -393,7 +393,7 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
         parents: &'a [M],
         tree: &'a IncludeTree,
         request: &'a Request,
-        context: &'a Context,
+        context: &'a Context<'_>,
         included: &'a mut Included,
     ) -> BoxFuture<'a, laravel::Result<()>>;
 
@@ -404,7 +404,7 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
         parent: &'a M,
         tree: &'a IncludeTree,
         request: &'a Request,
-        context: &'a Context,
+        context: &'a Context<'_>,
     ) -> BoxFuture<'a, laravel::Result<(Value, Vec<Value>)>>;
 
     fn validate_include(
@@ -434,11 +434,12 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     fn input_id(&self, id: &Value) -> Value;
 
     /// Validate the request against the related type, for the related resource route.
-    fn related_context(
+    fn related_context<'r>(
         &self,
+        request: &'r laravel::http::Request,
         parameters: &crate::query::QueryParameters,
         base_url: Option<String>,
-    ) -> Result<(Context, IncludeTree), JsonApiError>;
+    ) -> Result<(Context<'r>, IncludeTree), JsonApiError>;
 
     /// Whether the relationship declares how to write it.
     fn writable(&self) -> bool;
@@ -508,7 +509,7 @@ impl<F, M, R: Resource> Definition<F, M, R> {
 
     /// The related models a parent holds, without those the request's scope hides, or `None`
     /// when the relation isn't loaded.
-    fn related_of<'a>(&self, parent: &'a M, context: &Context) -> Option<Vec<&'a R>> {
+    fn related_of<'a>(&self, parent: &'a M, context: &Context<'_>) -> Option<Vec<&'a R>> {
         self.loaded_of(parent).map(|related| {
             related
                 .into_iter()
@@ -532,7 +533,7 @@ where
         models: &[M],
         name: &str,
         request: &Request,
-        context: &Context,
+        context: &Context<'_>,
     ) -> laravel::Result<Vec<usize>> {
         let related: Vec<&R> = models
             .iter()
@@ -726,7 +727,7 @@ where
         self.loaded_of(model).is_some()
     }
 
-    fn linkage(&self, model: &M, name: &str, context: &Context) -> Option<Value> {
+    fn linkage(&self, model: &M, name: &str, context: &Context<'_>) -> Option<Value> {
         let identify = |related: &R| identifier(R::TYPE, &key_of(related).to_string());
         let Some(related) = self.related_of(model, context) else {
             if context.is_withheld(M::TYPE, &identity(model), name) {
@@ -904,7 +905,7 @@ where
         parents: &'a [M],
         tree: &'a IncludeTree,
         request: &'a Request,
-        context: &'a Context,
+        context: &'a Context<'_>,
         included: &'a mut Included,
     ) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
@@ -931,7 +932,7 @@ where
         parent: &'a M,
         tree: &'a IncludeTree,
         request: &'a Request,
-        context: &'a Context,
+        context: &'a Context<'_>,
     ) -> BoxFuture<'a, laravel::Result<(Value, Vec<Value>)>> {
         Box::pin(async move {
             let related: Vec<R> = self
@@ -965,12 +966,13 @@ where
         }
     }
 
-    fn related_context(
+    fn related_context<'r>(
         &self,
+        request: &'r laravel::http::Request,
         parameters: &crate::query::QueryParameters,
         base_url: Option<String>,
-    ) -> Result<(Context, IncludeTree), JsonApiError> {
-        Context::for_request::<R>(parameters, base_url)
+    ) -> Result<(Context<'r>, IncludeTree), JsonApiError> {
+        Context::for_request::<R>(request, parameters, base_url)
     }
 
     fn missing<'a>(

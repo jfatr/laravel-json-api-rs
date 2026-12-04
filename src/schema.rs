@@ -168,6 +168,7 @@ impl Naming {
 }
 
 type Computed<M> = Arc<dyn Fn(&M) -> Value + Send + Sync>;
+type MetaFn<M> = Arc<dyn Fn(&M, &Request) -> Map<String, Value> + Send + Sync>;
 
 /// The fields, filters, sorts and pagination of a resource type.
 #[must_use]
@@ -175,6 +176,7 @@ pub struct Schema<M> {
     pub(crate) naming: Naming,
     hidden: HashSet<String>,
     computed: Vec<(String, Computed<M>)>,
+    meta: Option<MetaFn<M>>,
     pub(crate) relationships: Vec<Relationship<M>>,
     pub(crate) filters: Vec<Filter<M>>,
     pub(crate) sorts: Vec<Sort<M>>,
@@ -212,6 +214,7 @@ impl<M: Resource> Schema<M> {
             naming: Naming::default(),
             hidden: HashSet::new(),
             computed: Vec::new(),
+            meta: None,
             relationships: Vec::new(),
             filters: Vec::new(),
             sorts: vec![Sort::column("id", M::META.key.name())],
@@ -245,6 +248,24 @@ impl<M: Resource> Schema<M> {
         value: impl Fn(&M) -> Value + Send + Sync + 'static,
     ) -> Self {
         self.computed.push((name.into(), Arc::new(value)));
+        self
+    }
+
+    /// Add meta-information to every resource object of this type, the `meta` member that
+    /// `JsonApiResource::meta($request)` returns in laravel-json-api. The callback receives the
+    /// model and the request; an empty map leaves the member out.
+    ///
+    /// ```ignore
+    /// Schema::new().meta(|post: &Post, _request| {
+    ///     Map::from_iter([("readingTime".to_owned(), json!(post.body.len() / 1000))])
+    /// })
+    /// ```
+    #[must_use = "Schema is a builder: use the returned schema"]
+    pub fn meta(
+        mut self,
+        meta: impl Fn(&M, &Request) -> Map<String, Value> + Send + Sync + 'static,
+    ) -> Self {
+        self.meta = Some(Arc::new(meta));
         self
     }
 
@@ -406,7 +427,7 @@ impl<M: Resource> Schema<M> {
     pub(crate) fn attributes(
         &self,
         model: &M,
-        context: &Context,
+        context: &Context<'_>,
     ) -> Result<Map<String, Value>, laravel::Error> {
         let mut serialized = serialized_columns(model)?;
         // A declared rule maps the columns on its own; without one it is inferred, and only
@@ -455,7 +476,7 @@ impl<M: Resource> Schema<M> {
     pub(crate) fn resource_object(
         &self,
         model: &M,
-        context: &Context,
+        context: &Context<'_>,
     ) -> Result<ResourceObject, laravel::Error> {
         let id = key_of(model).to_string();
         let self_url = context
@@ -497,15 +518,21 @@ impl<M: Resource> Schema<M> {
                 links.insert("self".to_owned(), Value::String(url));
                 links
             }),
-            meta: None,
+            meta: self
+                .meta
+                .as_ref()
+                .map(|meta| meta(model, context.request))
+                .filter(|meta| !meta.is_empty()),
         })
     }
 }
 
-/// What every resource object of one response depends on: its links, sparse fieldsets and the
-/// related resources that their type's scope hides.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Context {
+/// What every resource object of one response depends on: the request, its links, sparse
+/// fieldsets and the related resources that their type's scope hides.
+#[derive(Debug, Clone)]
+pub(crate) struct Context<'r> {
+    /// The request the response answers, which per-resource meta reads.
+    pub(crate) request: &'r Request,
     /// The server's URL, such as `http://localhost/api/v1`, or `None` when links are off.
     pub(crate) base_url: Option<String>,
     pub(crate) fields: HashMap<String, HashSet<String>>,
@@ -527,7 +554,7 @@ struct Visibility {
 /// A model's connection (`None`: the default one) and id.
 type Identity = (Option<String>, String);
 
-impl Context {
+impl<'r> Context<'r> {
     fn visibility(&self) -> std::sync::MutexGuard<'_, Visibility> {
         self.visibility
             .lock()
@@ -570,6 +597,7 @@ impl Context {
     /// Validate the request's include paths and sparse fieldsets against the schema of `M`, the
     /// type of the primary data, and build the context of the response.
     pub(crate) fn for_request<M: Resource>(
+        request: &'r Request,
         parameters: &QueryParameters,
         base_url: Option<String>,
     ) -> Result<(Self, IncludeTree), JsonApiError> {
@@ -597,6 +625,7 @@ impl Context {
         }
         Ok((
             Self {
+                request,
                 base_url,
                 fields: parameters.fields.clone(),
                 visibility: Arc::default(),

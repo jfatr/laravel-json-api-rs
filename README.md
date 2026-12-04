@@ -21,11 +21,15 @@ requirement, so it combines with any 0.2.x application.
 
 ```rust,ignore
 use laravel::model::{BelongsTo, BelongsToMany, HasMany, model};
+use laravel::http::Method;
+use laravel::model::update;
 use laravel::routing::Router;
 use laravel::validation::Sometimes;
 use laravel_json_api::{
-    Action, Filter, PagePagination, RenameAll, Resource, Schema, Server, belongs_to_many, to_many, to_one,
+    Action, ActionRequest, Filter, JsonApiError, JsonApiResponse, PagePagination, RenameAll, Resource, Schema,
+    Server, belongs_to_many, to_many, to_one,
 };
+use serde_json::{Map, json};
 
 #[model]
 pub struct Post {
@@ -69,6 +73,8 @@ impl Resource for Post {
             .paginate(PagePagination::new(15).max_size(100))
             // or by cursor: .paginate(laravel_json_api::CursorPagination::new(15).max_limit(100))
             .max_depth(2)
+            // Per-resource `meta`, like `JsonApiResource::meta($request)`; an empty map leaves it out.
+            .meta(|post: &Post, _request| Map::from_iter([("popular".to_owned(), json!(post.view_count > 100))]))
     }
 
     async fn authorize(action: Action<'_, Self>, request: &laravel::http::Request) -> laravel::Result<bool> {
@@ -117,6 +123,13 @@ pub struct UpdatePost {
 // when the client prefers JSON:API, as the PHP fork's ExceptionParser does.
 // Application::configure().with_providers(|providers| { providers.add(laravel_json_api::service_provider()); })
 
+/// A custom action on one resource: the model comes found through `Resource::scope` (or a `404`).
+async fn publish(request: ActionRequest, mut post: Post) -> Result<JsonApiResponse, JsonApiError> {
+    update!(post { published: true }).await?;
+    // Encoded as `show` encodes it: links, `include`, `fields` and per-resource meta.
+    Ok(JsonApiResponse::resource(&request, post).await?.with_meta(Map::from_iter([("published".to_owned(), json!(true))])))
+}
+
 pub fn routes(route: &mut Router) {
     Server::new("/api/v1").routes(route, |server| {
         server
@@ -124,7 +137,12 @@ pub fn routes(route: &mut Router) {
             .store::<StorePost>()
             .update::<UpdatePost>()
             .destroy()
-            .update_relationships();
+            .update_relationships()
+            .action_with_id(Method::POST, "publish", publish)
+            .action(Method::GET, "count", |_: ActionRequest| async move {
+                let total = Post::query().count().await?;
+                Ok(JsonApiResponse::meta(Map::from_iter([("total".to_owned(), json!(total))])))
+            });
         // A write callback that also writes on another connection declares it, so a failure
         // after the write rolls that back too: `stores_on("name")` for the connection a create
         // stores the resource on, `writes_on(["audit"])` for further ones.
@@ -150,6 +168,8 @@ That registers, under `/api/v1`:
 | `PATCH /posts/{id}/relationships/{relationship}` | replace the related resources: `204`, or `200` with the new linkage when it differs from the request (opt-in with `update_relationships`) |
 | `POST /posts/{id}/relationships/{relationship}` | add to a to-many relationship, `204` (opt-in with `update_relationships`) |
 | `DELETE /posts/{id}/relationships/{relationship}` | remove from a to-many relationship, `204` (opt-in with `update_relationships`) |
+| `POST /posts/{id}/-actions/publish` | a custom action on one post (`action_with_id`) |
+| `GET /posts/-actions/count` | a custom action on the type (`action`) |
 
 ```http
 GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCount&filter[published]=true&page[size]=2
@@ -326,6 +346,15 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   `writes_on(["name"])`: each gets a nested transaction around the callback and the response. They
   commit one by one, so it isn't a two-phase commit. Both apply to the write routes registered
   after them.
+- **Custom actions** (`action`, `action_with_id`) live under `-actions`, the prefix
+  laravel-json-api's documentation registers them with (`->actions('-actions', ..)`);
+  `actions_prefix("")` puts the actions registered after it right below the resource. They
+  negotiate the content type, read the body and check query parameter names as the built-in
+  routes do, and their errors are JSON:API documents. The handler gets an `ActionRequest`
+  (the framework's request, the query parameters and the server URL) and authorizes it itself,
+  as an upstream controller action does. `JsonApiResponse::resource`, `::collection` and
+  `::meta` (upstream's `DataResponse` and `MetaResponse`) encode the answer with the request's
+  `include` and `fields`; `.with_meta(..)` and `.with_links(..)` add top-level members.
 - **Links** are on by default; `Server::links(false)` turns every `links` member off (the
   `Location` header of a `201` is still sent), like `jsonapi.links` in the PHP fork.
 
@@ -345,7 +374,10 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | ✓ (`update_relationships`; `belongs_to_many!`, or a declared `foreign_key` for `belongs_to`, with `owner_key` when the relation has one, and `has_many`, with `local_key` when the relation has one) |
 | Related identifiers in a request document checked for type (`422`) and existence (`404`) | ✓ | ✓ (existence under the related type's `Resource::scope`) |
 | Linkage of an unloaded `belongs_to` from its foreign key | ✓ | ✓ with a declared `foreign_key` that holds the related key (otherwise, and with `owner_key`, linkage only when loaded); `null` when the related type's `Resource::scope` hides it |
-| `withCount` / countable relationships, meta per resource | ✓ | — |
+| `withCount` / countable relationships | ✓ | — |
+| Meta per resource (`JsonApiResource::meta`) | ✓ | ✓ (`Schema::meta`); per-resource `links` — |
+| Custom actions (`$actions->post('search')`, `->withId()->post('publish')`) | ✓ | ✓ (`action`, `action_with_id`, under `-actions`) |
+| `DataResponse`, `MetaResponse`, `withMeta`, `withLinks` | ✓ | ✓ (`JsonApiResponse::resource`, `::collection`, `::meta`, `.with_meta`, `.with_links`) |
 | Polymorphic (`morph_to`) relationships | ✓ | — |
 | Content negotiation (`415` with media type parameters, `406` on `Accept`) | ✓ | ✓ |
 | Unknown reserved query parameters (`?limit=1`) answer `400` | — (ignored) | ✓ (JSON:API 1.0 MUST) |
