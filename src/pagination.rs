@@ -4,9 +4,9 @@
 use crate::error::JsonApiError;
 use base64::Engine as _;
 use base64::engine::DecodePaddingMode;
-use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
 
 /// How a schema paginates its index: [`PagePagination`] or [`CursorPagination`].
 ///
@@ -102,8 +102,9 @@ impl PagePagination {
             }
         };
         let number = read("number", 1)?;
-        let size = read("size", self.default_size)?;
-        if size > self.max_size {
+        let size = read("size", self.default_size.min(self.max_size).max(1))?;
+        // The configured default never answers a `400` for a parameter the client didn't send.
+        if page.contains_key("size") && size > self.max_size {
             return Err(JsonApiError::bad_parameter(
                 "page[size]",
                 format!("The page size must not be greater than {}.", self.max_size),
@@ -129,7 +130,10 @@ impl PagePagination {
 /// The index pages with the framework's cursor paginator, so a page runs one query (two with
 /// [`with_total`](Self::with_total)) and never an offset, which suits large or changing
 /// collections. A cursor is opaque text, as upstream: send the `page[after]` or `page[before]`
-/// value of the `next` or `prev` link back unchanged. The index orders by the requested sort, or
+/// value of the `next` or `prev` link back unchanged. Each cursor wraps the framework's cursor
+/// together with the sort order and the direction it belongs to, encrypted and authenticated with
+/// the application's `APP_KEY` (`laravel::crypt`), so a client can't alter it and the
+/// application needs a key. The index orders by the requested sort, or
 /// the schema's default sort, and then by the resource key (descending unless
 /// [`ascending`](Self::ascending)) so every row has one place in the order; each sorted column
 /// must be one that is never `NULL`.
@@ -139,9 +143,10 @@ impl PagePagination {
 /// links are on. `from` and `to` are the cursors before the first and after the last resource of
 /// the page, `null` when no page lies in that direction.
 ///
-/// A `page[after]` or `page[before]` that isn't a cursor of the index's current order, or a
-/// cursor sent under the other name, is a `400` naming the parameter; the framework alone would
-/// answer the first page instead. When a request sends both, `page[before]` wins, as upstream.
+/// A `page[after]` or `page[before]` that isn't a cursor this index wrote, belongs to another sort
+/// order (other sort fields or directions), or is sent under the other name, is a `400` naming
+/// the parameter; the framework alone would answer the first page instead. When a request sends
+/// both, `page[before]` wins, as upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorPagination {
     pub(crate) default_limit: u64,
@@ -166,8 +171,7 @@ pub(crate) enum Total {
 /// The page a cursor-paginated request asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CursorRequest {
-    /// The cursor, its parameter name, its column names, and whether it points before
-    /// (`page[before]`) rather than after (`page[after]`).
+    /// The cursor the request sent, if any.
     pub(crate) cursor: Option<RequestedCursor>,
     pub(crate) limit: u64,
 }
@@ -178,7 +182,7 @@ pub(crate) struct RequestedCursor {
     pub(crate) text: String,
     /// `page[after]` or `page[before]`, with the configured key.
     pub(crate) parameter: String,
-    pub(crate) columns: BTreeSet<String>,
+    /// Whether it came as `page[before]` rather than `page[after]`.
     pub(crate) before: bool,
 }
 
@@ -301,28 +305,20 @@ impl CursorPagination {
                 .transpose()
         };
         let limit = match text(&self.limit)? {
-            None => self.default_limit.max(1),
+            // The configured default never answers a `400` for a parameter the client didn't send.
+            None => self.default_limit.min(self.max_limit).max(1),
             Some(limit) => limit
                 .trim()
                 .parse::<u64>()
                 .ok()
-                .filter(|limit| *limit >= 1)
+                .filter(|limit| (1..=self.max_limit).contains(limit))
                 .ok_or_else(|| {
                     JsonApiError::bad_parameter(
                         format!("page[{}]", self.limit),
-                        "Expected a whole number of at least 1.",
+                        format!("Expected a whole number from 1 to {}.", self.max_limit),
                     )
                 })?,
         };
-        if limit > self.max_limit {
-            return Err(JsonApiError::bad_parameter(
-                format!("page[{}]", self.limit),
-                format!(
-                    "The page limit must not be greater than {}.",
-                    self.max_limit
-                ),
-            ));
-        }
         // `page[before]` wins over `page[after]`, as in laravel-json-api's `Cursor`.
         let before = text(&self.before)?;
         let after = text(&self.after)?;
@@ -331,134 +327,87 @@ impl CursorPagination {
             (None, Some(text)) => Some((text, &self.after, false)),
             (None, None) => None,
         };
-        let cursor = cursor
-            .map(|(text, key, before)| {
-                let parameter = format!("page[{key}]");
-                match decode_cursor(text) {
-                    Some((columns, points_to_next)) if points_to_next != before => {
-                        Ok(RequestedCursor {
-                            text: text.to_owned(),
-                            parameter,
-                            columns,
-                            before,
-                        })
-                    }
-                    Some(_) => Err(JsonApiError::bad_parameter(
-                        parameter,
-                        if before {
-                            "This cursor points after a resource: send it as the after cursor."
-                        } else {
-                            "This cursor points before a resource: send it as the before cursor."
-                        },
-                    )),
-                    None => Err(JsonApiError::bad_parameter(
-                        parameter,
-                        "Expected a cursor from a pagination link.",
-                    )),
-                }
-            })
-            .transpose()?;
+        let cursor = cursor.map(|(text, key, before)| RequestedCursor {
+            text: text.to_owned(),
+            parameter: format!("page[{key}]"),
+            before,
+        });
         Ok(Some(CursorRequest { cursor, limit }))
     }
 }
 
-/// URL-safe base64 without padding, read with or without it: how the framework writes cursors.
-const CURSOR: GeneralPurpose = GeneralPurpose::new(
+/// URL-safe base64 without padding, read with or without it, so a cursor goes into a query
+/// string as it is.
+const URL_SAFE: GeneralPurpose = GeneralPurpose::new(
     &base64::alphabet::URL_SAFE,
     GeneralPurposeConfig::new()
         .with_encode_padding(false)
         .with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-/// The column names of a cursor and whether it points to the items after its row, or `None`
-/// when `text` isn't a cursor.
+/// The cursor this library publishes: the framework's cursor, with the sort order and the
+/// direction it belongs to. The framework's cursor records neither reliably, and a client could
+/// forge one with values of any type, which would reach the database.
+#[derive(Debug, Serialize, Deserialize)]
+struct Envelope {
+    /// The index and ordering the cursor was written for, such as `/api/v1/posts:viewCount|-id`.
+    order: String,
+    /// Whether it points before its row (`page[before]`) rather than after it.
+    before: bool,
+    /// The framework's cursor text.
+    cursor: String,
+}
+
+/// Wrap one of the framework's cursors for `order` and direction, encrypted and authenticated
+/// with the application's key, in URL-safe base64.
+pub(crate) fn seal(order: &str, before: bool, cursor: String) -> laravel::Result<String> {
+    let payload = laravel::crypt::encrypt(Envelope {
+        order: order.to_owned(),
+        before,
+        cursor,
+    })?;
+    // `encrypt` writes standard base64, whose `+`, `/` and `=` a query string would escape.
+    let bytes = STANDARD
+        .decode(&payload)
+        .map_err(|error| laravel::Error::msg(format!("unexpected encrypted payload: {error}")))?;
+    Ok(URL_SAFE.encode(bytes))
+}
+
+/// The framework's cursor inside a cursor this library sealed for `order` (the index and its
+/// ordering) and `before`.
 ///
-/// laravel-rust reads cursor text that it can't decode, or that doesn't name every ordered
-/// column, as a request for the first page, and has no public API to tell such text apart. A bad
-/// cursor must be a `400` naming its parameter (JSON:API 1.0), so this reads the framework's
-/// cursor format (URL-safe base64 of a JSON object of column values and `_pointsToNextItems`)
-/// as far as needed to reject what it would ignore: anything but such an object, a direction
-/// that doesn't match the parameter, and values it can't bind (`null`, lists, a typed value that
-/// doesn't parse as its type). The routes then compare the columns with those of the cursors the
-/// page returns.
-pub(crate) fn decode_cursor(text: &str) -> Option<(BTreeSet<String>, bool)> {
-    let json = CURSOR.decode(text).ok()?;
-    let Value::Object(mut object) = serde_json::from_slice(&json).ok()? else {
-        return None;
-    };
-    let Value::Bool(points_to_next) = object.remove("_pointsToNextItems")? else {
-        return None;
-    };
-    let mut columns = BTreeSet::new();
-    for (column, value) in object {
-        let bindable = match &value {
-            Value::Bool(_) | Value::Number(_) | Value::String(_) => true,
-            Value::Object(tagged) => tagged.len() == 1 && tagged.iter().all(parses_as_tagged),
-            Value::Null | Value::Array(_) => false,
-        };
-        if !bindable {
-            return None;
-        }
-        columns.insert(column);
+/// # Errors
+///
+/// A `400` naming `parameter` when the text isn't a cursor this application sealed, points the
+/// other way, or belongs to another ordering.
+pub(crate) fn open(
+    text: &str,
+    parameter: &str,
+    before: bool,
+    order: &str,
+) -> Result<String, JsonApiError> {
+    let envelope = URL_SAFE
+        .decode(text)
+        .ok()
+        .and_then(|bytes| laravel::crypt::decrypt::<Envelope>(&STANDARD.encode(bytes)).ok())
+        .ok_or_else(|| {
+            JsonApiError::bad_parameter(parameter, "Expected a cursor from a pagination link.")
+        })?;
+    if envelope.before != before {
+        return Err(JsonApiError::bad_parameter(
+            parameter,
+            if before {
+                "This cursor points after a resource: send it as the after cursor."
+            } else {
+                "This cursor points before a resource: send it as the before cursor."
+            },
+        ));
     }
-    Some((columns, points_to_next))
-}
-
-/// Whether a typed cursor value, such as `{"timestamp": "2026-11-04T02:41:00Z"}`, names a type
-/// the framework writes and parses as that type, as the framework parses it to bind it.
-fn parses_as_tagged((tag, value): (&String, &Value)) -> bool {
-    use laravel::time::civil;
-    let Some(text) = value.as_str() else {
-        return false;
-    };
-    match tag.as_str() {
-        "date" => text.parse::<civil::Date>().is_ok(),
-        "time" => text.parse::<civil::Time>().is_ok(),
-        "datetime" => text.parse::<civil::DateTime>().is_ok(),
-        "timestamp" => text.parse::<laravel::time::Timestamp>().is_ok(),
-        "decimal" => text.parse::<laravel::numeric::Decimal>().is_ok(),
-        "uuid" => text.parse::<laravel::str::Uuid>().is_ok(),
-        "ulid" => text.parse::<laravel::str::Ulid>().is_ok(),
-        _ => false,
+    if envelope.order != order {
+        return Err(JsonApiError::bad_parameter(
+            parameter,
+            "This cursor belongs to another index or sort order.",
+        ));
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn encode(json: &str) -> String {
-        CURSOR.encode(json)
-    }
-
-    #[test]
-    fn a_framework_cursor_decodes_to_its_columns_and_direction() {
-        let text = encode(
-            r#"{"created_at":{"timestamp":"2026-11-04T02:41:00Z"},"id":42,"slug":"a","_pointsToNextItems":false}"#,
-        );
-        let (columns, points_to_next) = decode_cursor(&text).expect("a cursor");
-        assert_eq!(
-            columns.into_iter().collect::<Vec<_>>(),
-            ["created_at", "id", "slug"]
-        );
-        assert!(!points_to_next);
-    }
-
-    #[test]
-    fn text_the_framework_would_ignore_is_no_cursor() {
-        for json in [
-            r#"{"id":1}"#,
-            r#"[]"#,
-            r#"{"_pointsToNextItems":"yes"}"#,
-            r#"{"id":null,"_pointsToNextItems":true}"#,
-            r#"{"id":[1],"_pointsToNextItems":true}"#,
-            r#"{"at":{"timestamp":"yesterday"},"_pointsToNextItems":true}"#,
-            r#"{"at":{"colour":"red"},"_pointsToNextItems":true}"#,
-            r#"{"at":{"date":"2026-01-01","time":"10:00"},"_pointsToNextItems":true}"#,
-        ] {
-            assert_eq!(decode_cursor(&encode(json)), None, "{json}");
-        }
-        assert_eq!(decode_cursor("not a cursor"), None);
-        assert_eq!(decode_cursor(""), None);
-    }
+    Ok(envelope.cursor)
 }

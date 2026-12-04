@@ -55,6 +55,11 @@ impl<M: Model> Sort<M> {
 
     /// Sort with a callback that receives the query and whether the request asked for
     /// descending order, such as a sort by a subquery or a relation count.
+    ///
+    /// With [`CursorPagination`](crate::CursorPagination) the callback must order by columns,
+    /// never expressions, and must not order by the resource key unless the pagination uses
+    /// [`without_key_sort`](crate::CursorPagination::without_key_sort): the library can't see
+    /// what a custom sort orders by, and the framework's cursor refuses a column ordered twice.
     pub fn custom(
         name: impl Into<String>,
         apply: impl Fn(Builder<M>, bool) -> Builder<M> + Send + Sync + 'static,

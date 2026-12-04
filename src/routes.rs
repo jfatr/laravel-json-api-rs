@@ -4,7 +4,7 @@ use crate::document::{JsonApiResponse, MEDIA_TYPE};
 use crate::encoder;
 use crate::error::JsonApiError;
 use crate::negotiation;
-use crate::pagination::{CursorPagination, CursorRequest, Pagination, Total, decode_cursor};
+use crate::pagination::{CursorPagination, CursorRequest, Pagination, Total, open, seal};
 use crate::query::IncludeTree;
 use crate::query::QueryParameters;
 use crate::relationship::{BoxFuture, Mode, Relationship};
@@ -13,7 +13,7 @@ use crate::schema::{
     query_on, schema,
 };
 use laravel::axum::extract::Request as HttpRequest;
-use laravel::db::{Builder, col};
+use laravel::db::Builder;
 use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
 use laravel::model::{CreateBuilder, Fill, UpdateBuilder};
 use laravel::routing::{Params, Router};
@@ -578,8 +578,11 @@ async fn index<M: Resource>(
     } else {
         &parameters.sort
     };
-    let mut key_sorted = false;
-    for field in sorts {
+    let cursor_paginated = matches!(schema.pagination, Some(Pagination::Cursor(_)));
+    // The column each sort fills in a row, by the name the row holds it under: `cursor_paginate`
+    // refuses two orders a row holds under one name.
+    let mut ordered: Vec<(&str, String)> = Vec::new();
+    for (index, field) in sorts.iter().enumerate() {
         let sort = schema
             .sorts
             .iter()
@@ -590,9 +593,38 @@ async fn index<M: Resource>(
                     format!("Sort parameter {} is not allowed.", field.name),
                 )
             })?;
-        key_sorted |= sort.column.as_deref() == Some(M::META.key.name());
+        // A repeated name orders its column twice, whatever the sort orders by.
+        if cursor_paginated && sorts[..index].iter().any(|seen| seen.name == field.name) {
+            return Err(JsonApiError::bad_parameter(
+                "sort",
+                format!("Sort parameter {} is repeated.", field.name),
+            ));
+        }
+        if let Some(column) = &sort.column {
+            let column = row_column::<M>(column);
+            if cursor_paginated
+                && let Some((other, _)) = ordered.iter().find(|(_, seen)| *seen == column)
+            {
+                return Err(JsonApiError::bad_parameter(
+                    "sort",
+                    format!(
+                        "Sort parameters {other} and {} order by the same column.",
+                        field.name
+                    ),
+                ));
+            }
+            ordered.push((&field.name, column));
+        }
         query = sort.apply(query, field.descending);
     }
+    let order = sorts
+        .iter()
+        .map(|field| format!("{}{}", if field.descending { "-" } else { "" }, field.name))
+        .collect::<Vec<_>>()
+        .join(",");
+    let key_sorted = ordered
+        .iter()
+        .any(|(_, column)| column == M::META.key.name());
 
     let url = context
         .base_url
@@ -627,9 +659,17 @@ async fn index<M: Resource>(
         Some(Pagination::Cursor(pagination)) => match pagination.resolve(&parameters.page)? {
             None => (query.get().await?, None),
             Some(page) => {
-                let (models, meta, links) =
-                    cursor_page(query, pagination, page, key_sorted, url.as_deref(), request)
-                        .await?;
+                let (models, meta, links) = cursor_page::<M>(
+                    query,
+                    pagination,
+                    page,
+                    // A cursor belongs to one index (server and type) and one ordering.
+                    &format!("{}/{}:{order}", server.path, M::TYPE),
+                    key_sorted,
+                    url.as_deref(),
+                    request,
+                )
+                .await?;
                 (models, Some((meta, links)))
             }
         },
@@ -644,6 +684,20 @@ async fn index<M: Resource>(
         }
     }
     Ok(JsonApiResponse::ok(Value::Object(document)))
+}
+
+/// The name a row of the index holds a sorted column under, as `cursor_paginate` reads it: a
+/// column of the model's own table under its name, and another table's column under the alias
+/// `{table}_{column}` the framework selects it as (`users.id` is `users_id`).
+fn row_column<M: Resource>(column: &str) -> String {
+    match column.rsplit_once('.') {
+        None => column.to_owned(),
+        Some((table, name)) if table == M::META.table => name.to_owned(),
+        Some((table, name)) => {
+            let table = table.rsplit('.').next().unwrap_or(table);
+            format!("{table}_{name}")
+        }
+    }
 }
 
 /// The request's query parameters other than `page[..]`, which every pagination link keeps.
@@ -690,10 +744,14 @@ fn page_links(url: &str, request: &Request, number: u64, size: u64, last: u64) -
 
 /// One cursor page of the sorted index query: its resources, `meta.page`, and the `first`,
 /// `prev` and `next` links when the server writes links.
+///
+/// `sorts` names the index and its requested sorts, such as `/api/v1/posts:viewCount`; with the
+/// key this function appends, it is the ordering every cursor of the page is sealed for.
 async fn cursor_page<M: Resource>(
     mut query: Builder<M>,
     pagination: &CursorPagination,
     page: CursorRequest,
+    sorts: &str,
     key_sorted: bool,
     url: Option<&str>,
     request: &Request,
@@ -709,44 +767,60 @@ async fn cursor_page<M: Resource>(
         None
     };
     if pagination.key_sort && !key_sorted {
-        let key = col(M::META.key.name());
+        // The model's own key column: in a query that joins another table, the cursor then
+        // compares the model's key, never an ambiguous `id`.
+        let key = M::META.key;
         query = query.order_by(if pagination.descending {
             key.desc()
         } else {
             key.asc()
         });
     }
-    // An empty cursor is no cursor: the first page, never the request's own `cursor` parameter.
-    let text = page
+    // The ordering a cursor belongs to: the sorts, then the key this function appends.
+    let key_appended = pagination.key_sort && !key_sorted;
+    let order = format!(
+        "{sorts}|{}",
+        if !key_appended {
+            String::new()
+        } else if pagination.descending {
+            format!("-{}", M::META.key.name())
+        } else {
+            M::META.key.name().to_owned()
+        }
+    );
+    let requested = page
         .cursor
         .as_ref()
-        .map_or("", |cursor| cursor.text.as_str());
+        .map(|cursor| open(&cursor.text, &cursor.parameter, cursor.before, &order))
+        .transpose()?;
+    // An empty cursor is no cursor: the first page, never the request's own `cursor` parameter.
+    let text = requested.as_deref().unwrap_or("");
     let paginator = query.cursor_paginate(page.limit).cursor(text).await?;
-    let previous = paginator.previous_cursor();
-    let next = paginator.next_cursor();
 
     if let Some(cursor) = &page.cursor {
-        // The framework answers the first page for a cursor that doesn't name every ordered
-        // column, such as one from another sort. An "after" cursor it accepts never gives the
-        // first page, and a "before" one always leaves a page after it; otherwise the columns
-        // must cover those of the cursors this page returns.
+        // An authentic cursor the framework still ignores (the schema changed what a sort
+        // orders by): an "after" cursor it accepts never gives the first page, and a "before"
+        // one always leaves a page after it.
         let ignored = if cursor.before {
             !paginator.has_more_pages()
         } else {
             paginator.on_first_page()
         };
-        let foreign = previous
-            .iter()
-            .chain(&next)
-            .filter_map(|edge| decode_cursor(edge))
-            .any(|(columns, _)| !columns.is_subset(&cursor.columns));
-        if ignored || foreign {
+        if ignored {
             return Err(JsonApiError::bad_parameter(
                 cursor.parameter.clone(),
                 "This cursor does not belong to the requested sort order.",
             ));
         }
     }
+    let previous = paginator
+        .previous_cursor()
+        .map(|cursor| seal(&order, true, cursor))
+        .transpose()?;
+    let next = paginator
+        .next_cursor()
+        .map(|cursor| seal(&order, false, cursor))
+        .transpose()?;
 
     let mut meta = json!({
         "perPage": paginator.per_page(),

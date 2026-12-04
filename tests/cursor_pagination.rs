@@ -98,6 +98,9 @@ fn app() -> Application {
                     server.resource::<Article>();
                     server.resource::<Story>();
                 });
+                Server::new("/api/v2").routes(route, |server| {
+                    server.resource::<Article>();
+                });
             });
         })
         .create()
@@ -325,4 +328,36 @@ async fn keys_direction_and_totals_are_configurable() {
     assert_eq!(ids(&get(&app, prev).await), ["1", "2"]);
 
     assert_bad_parameter(&app, "/api/v1/stories?page[after]=x", "page[after]").await;
+}
+
+#[tokio::test]
+async fn a_cursor_belongs_to_one_index() {
+    let app = app();
+    // `articles?sort=id` and `stories?sort=id` order by the same text: the index tells them apart.
+    let articles = get(&app, "/api/v1/articles?sort=id&page[limit]=2").await;
+    let after = articles["meta"]["page"]["to"].as_str().unwrap();
+    assert_bad_parameter(
+        &app,
+        &format!("/api/v1/stories?sort=id&page[starting-after]={after}"),
+        "page[starting-after]",
+    )
+    .await;
+
+    // The same type under another server is another index.
+    let first = get(&app, "/api/v1/articles?page[limit]=2").await;
+    let after = first["meta"]["page"]["to"].as_str().unwrap();
+    assert_bad_parameter(
+        &app,
+        &format!("/api/v2/articles?page[limit]=2&page[after]={after}"),
+        "page[after]",
+    )
+    .await;
+    assert_eq!(
+        ids(&get(
+            &app,
+            &format!("/api/v1/articles?page[limit]=2&page[after]={after}")
+        )
+        .await),
+        ["3", "2"]
+    );
 }

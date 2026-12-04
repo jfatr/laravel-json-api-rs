@@ -266,17 +266,23 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 - **Cursor pagination** (`CursorPagination`, as upstream's) pages with the framework's
   `cursor_paginate`: one query per page, no offset. The index orders by the requested (or
   default) sort and then by the key, descending unless `.ascending()` (`.without_key_sort()` drops
-  it), so each sorted column must never be `NULL`, and a `Sort::custom` must order by columns, not
-  expressions (the framework's cursor needs each row's value). Cursors are opaque, as upstream: `page[after]`
-  takes the cursor of the `next` link and `page[before]` that of the `prev` link. `meta.page` holds
-  `perPage`, `from`, `to`, `hasMore` and, with `.with_total()` or `.with_total_on_first_page()`,
-  `total`; `links` hold `first`, `prev` and `next`, never `last`. `.with_after_key(..)`,
-  `.with_before_key(..)` and `.with_limit_key(..)` rename the parameters, and `.max_limit(..)`
-  bounds `page[limit]` (250 by default). Differences with upstream: a cursor that isn't one of
-  this index's sort order, or is sent under the other name, is a `400` naming the parameter
-  (laravel-rust alone would answer the first page); `from` and `to` are `null` when no page lies in
-  that direction; and a `page[before]` response links `next` too. When a request sends both
-  cursors, `page[before]` wins, as upstream.
+  it), so each sorted column must never be `NULL`. A repeated sort (`sort=id,-id`) or two sorts on
+  one column (`posts.id` and `id`) is a `400` on `sort`; a sort on the qualified key counts as the
+  key, and one on another table's `id` doesn't. A `Sort::custom` must order by columns, not expressions, and not by the key
+  unless the pagination uses `.without_key_sort()`: the library can't see what it orders by.
+  Cursors are opaque, as upstream: `page[after]` takes the cursor of the `next` link and
+  `page[before]` that of the `prev` link. Each wraps the framework's cursor with the index (server
+  and type), sort order and direction it belongs to, encrypted and authenticated with the application's `APP_KEY`
+  (`laravel::crypt`) and written in URL-safe base64, so the application needs a key. `meta.page`
+  holds `perPage`, `from`, `to`, `hasMore` and, with `.with_total()` or
+  `.with_total_on_first_page()`, `total`; `links` hold `first`, `prev` and `next`, never `last`.
+  `.with_after_key(..)`, `.with_before_key(..)` and `.with_limit_key(..)` rename the parameters,
+  and `.max_limit(..)` bounds `page[limit]` (250 by default; a larger default is lowered to it).
+  Differences with upstream: a cursor this index didn't write (another type, server, sort
+  order or direction), or one sent under the other name is a `400` naming the parameter (laravel-rust alone
+  would answer the first page, and an upstream cursor can be edited by the client); `from` and
+  `to` are `null` when no page lies in that direction; and a `page[before]` response links `next`
+  too. When a request sends both cursors, `page[before]` wins, as upstream.
 - **Single-resource routes** (show, related, relationship, store, update, destroy) reject `sort`
   and `page` with a `400`; only the index sorts and paginates.
 - **Query parameter names** follow JSON:API 1.0: names made only of a-z are reserved for the
@@ -327,7 +333,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Filters `WhereIdIn`, `WhereIdNotIn`, `Where`, `WhereIn`, `WhereNotIn`, `WhereHas`, custom | ✓ | ✓ (`where_has` takes ids) |
 | Sorts by attribute, custom sorts, default sort | ✓ | ✓ |
 | Page pagination with meta and links | ✓ | ✓ |
-| Cursor pagination | ✓ | ✓ (`CursorPagination`; a foreign cursor is a `400`) |
+| Cursor pagination | ✓ | ✓ (`CursorPagination`; cursors are encrypted and bound to the sort order, a foreign one is a `400`) |
 | Authorizers per action, including related/relationship reads | ✓ | ✓ (`Resource::authorize`) |
 | `indexQuery` / `relatableQuery` scoping | ✓ | ✓ `Resource::scope` applies to every lookup of the type, included and related resources too; no per-relationship hook |
 | Store / update / destroy with validation and `source.pointer` | ✓ | ✓ |
