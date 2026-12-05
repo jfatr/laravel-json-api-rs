@@ -310,9 +310,10 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     ) -> BoxFuture<'a, laravel::Result<()>>;
 
     /// Check the related resources some model already holds, loaded by the application rather
-    /// than by an include, against the related type's scope, and record in `context` those it
-    /// hides, so linkage leaves them out. One query per connection, none when nothing is loaded
-    /// or the scope adds no clause.
+    /// than by an include, and those a `belongs_to` linkage reads from an unloaded model's
+    /// foreign key, against the related type's scope, and record in `context` those it hides, so
+    /// linkage leaves them out. One query per connection, none when there is nothing to check or
+    /// the scope adds no clause.
     fn check_loaded<'a>(
         &'a self,
         models: &'a [M],
@@ -423,6 +424,18 @@ impl<F, M, R: Resource> Definition<F, M, R> {
         }
     }
 
+    /// The identity of the resource that `parent`'s foreign key names, as the writer reads it
+    /// when the relation isn't loaded: its key, on the connection the relation queries.
+    fn written_identity(&self, parent: &M) -> Option<(Option<String>, R::Key)>
+    where
+        M: Model,
+    {
+        let linkage = self.writer.as_ref()?.linkage(parent)?;
+        let key = crate::schema::parse_key::<R>(linkage.get("id")?.as_str()?)?;
+        let connection = related_connection::<M, R>(Some(parent)).map(str::to_owned);
+        Some((connection, key))
+    }
+
     /// The related models a parent holds, without those the request's scope hides, or `None`
     /// when the relation isn't loaded.
     fn related_of<'a>(&self, parent: &'a M, context: &Context) -> Option<Vec<&'a R>> {
@@ -488,14 +501,26 @@ async fn hidden_ids<R: Resource>(
     related: &[&R],
     request: &Request,
 ) -> laravel::Result<HashSet<(Option<String>, String)>> {
+    let keys = related.iter().map(|model| {
+        let connection = connection_of(*model).map(str::to_owned);
+        (connection, key_of(*model).clone())
+    });
+    hidden_keys::<R>(keys, request).await
+}
+
+/// The identities among `keys`, related rows by connection and key, that `R::scope` hides for
+/// the request: one query per connection, none where the scope adds no clause.
+async fn hidden_keys<R: Resource>(
+    keys: impl IntoIterator<Item = (Option<String>, R::Key)>,
+    request: &Request,
+) -> laravel::Result<HashSet<(Option<String>, String)>> {
     let mut groups: BTreeMap<Option<String>, BTreeMap<String, R::Key>> = BTreeMap::new();
-    for model in related {
-        let key = key_of(*model);
+    for (connection, key) in keys {
         groups
-            .entry(connection_of(*model).map(str::to_owned))
+            .entry(connection)
             .or_default()
             .entry(key.to_string())
-            .or_insert_with(|| key.clone());
+            .or_insert(key);
     }
     let mut hidden = HashSet::new();
     for (connection, keys) in groups {
@@ -534,7 +559,14 @@ where
             if context.is_withheld(M::TYPE, &identity(model), name) {
                 return Some(Value::Null);
             }
-            return self.writer.as_ref()?.linkage(model);
+            // Read from the foreign key: `null` when the scope hides the resource it names.
+            let linkage = self.writer.as_ref()?.linkage(model)?;
+            let hidden = self
+                .written_identity(model)
+                .is_some_and(|(connection, key)| {
+                    context.is_hidden(R::TYPE, &(connection, key.to_string()))
+                });
+            return Some(if hidden { Value::Null } else { linkage });
         };
         Some(if self.is_many() {
             Value::Array(related.into_iter().map(identify).collect())
@@ -621,6 +653,16 @@ where
                 .collect();
             if !related.is_empty() {
                 context.hide(R::TYPE, hidden_ids::<R>(&related, request).await?);
+            }
+            // The resources a `belongs_to` linkage reads from the foreign key of a model that
+            // doesn't hold the relation.
+            let written: Vec<_> = models
+                .iter()
+                .filter(|model| self.loaded_of(model).is_none())
+                .filter_map(|model| self.written_identity(model))
+                .collect();
+            if !written.is_empty() {
+                context.hide(R::TYPE, hidden_keys::<R>(written, request).await?);
             }
             Ok(())
         })

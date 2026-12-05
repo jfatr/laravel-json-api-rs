@@ -8,8 +8,7 @@ use crate::query::IncludeTree;
 use crate::query::QueryParameters;
 use crate::relationship::{BoxFuture, Mode, Relationship};
 use crate::schema::{
-    Action, Context, Naming, Resource, Schema, base_query, connection_of, key_of, parse_key,
-    schema,
+    Action, Context, Naming, Resource, Schema, base_query, connection_of, key_of, parse_key, schema,
 };
 use laravel::axum::extract::Request as HttpRequest;
 use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
@@ -1123,7 +1122,12 @@ async fn relationship_document<M: Resource>(
 ) -> laravel::Result<Map<String, Value>> {
     relationship
         .inner
-        .load(std::slice::from_mut(&mut model), &relationship.name, request, context)
+        .load(
+            std::slice::from_mut(&mut model),
+            &relationship.name,
+            request,
+            context,
+        )
         .await?;
     let mut document = Map::new();
     document.insert(

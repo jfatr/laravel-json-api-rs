@@ -278,7 +278,8 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   (none when the scope adds no clause), so a `BelongsTo<Post>` that can't be empty still loads.
   The model is then left without a hidden post, so a computed attribute can't read it; its
   linkage reads `null` and it is left out of `included`. Relationships the application loads
-  itself (a scope's `.with(..)`, a write callback) are checked too, for their linkage only. The
+  itself (a scope's `.with(..)`, a write callback) are checked too, for their linkage only, and
+  so is the linkage a `belongs_to` with a declared `foreign_key` reads from an unloaded model. The
   scope belongs to the related type: a per-relationship `relatableQuery` on the parent schema has
   no equivalent yet.
 - **Writes are atomic**: a create or an update writes the resource and builds its response in
@@ -302,7 +303,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Store / update / destroy with validation and `source.pointer` | ✓ | ✓ |
 | Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | ✓ (`update_relationships`; `belongs_to_many!`, or a declared `foreign_key` for `belongs_to`, with `owner_key` when the relation has one, and `has_many`, with `local_key` when the relation has one) |
 | Related identifiers in a request document checked for type (`422`) and existence (`404`) | ✓ | ✓ (existence under the related type's `Resource::scope`) |
-| Linkage of an unloaded `belongs_to` from its foreign key | ✓ | ✓ with a declared `foreign_key` that holds the related key (otherwise, and with `owner_key`, linkage only when loaded) |
+| Linkage of an unloaded `belongs_to` from its foreign key | ✓ | ✓ with a declared `foreign_key` that holds the related key (otherwise, and with `owner_key`, linkage only when loaded); `null` when the related type's `Resource::scope` hides it |
 | `withCount` / countable relationships, meta per resource | ✓ | — |
 | Polymorphic (`morph_to`) relationships | ✓ | — |
 | Content negotiation (`415` with media type parameters, `406` on `Accept`) | ✓ | ✓ |

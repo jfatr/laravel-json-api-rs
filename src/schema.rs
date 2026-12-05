@@ -74,7 +74,9 @@ pub trait Resource: Model + Serialize {
     /// is left without the relation, so a computed attribute can't read it, its linkage reads
     /// `null` and the resource is left out of `included`. A relationship the application loads
     /// itself, such as through `.with(..)` here, is checked the same way for its linkage, but
-    /// the model keeps what was loaded: a computed attribute that reads it sees it.
+    /// the model keeps what was loaded: a computed attribute that reads it sees it. So is the
+    /// linkage a `belongs_to` with a declared foreign key reads from a model that doesn't hold
+    /// the relation: `null` when the scope hides the resource it names.
     ///
     /// A create or an update writes the resource and builds its response in one transaction on
     /// the resource's connection, so a scope that fails an include rolls the write back.
