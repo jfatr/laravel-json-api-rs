@@ -24,7 +24,7 @@ use laravel::model::{BelongsTo, BelongsToMany, HasMany, model};
 use laravel::http::Method;
 use laravel::model::update;
 use laravel::routing::Router;
-use laravel::validation::Sometimes;
+use laravel::validation::{Rule, Rules, Sometimes, ValidatesRequest};
 use laravel_json_api::{
     Action, ActionRequest, Filter, JsonApiError, JsonApiResponse, PagePagination, RenameAll, Resource, Schema,
     Server, belongs_to_many, to_many, to_one,
@@ -103,7 +103,6 @@ impl Resource for Post {
 
 /// `POST /posts`: attributes and relationship ids, in snake case, validated and filled.
 #[laravel::input(fills = Post)]
-#[validate(anyone)]
 pub struct StorePost {
     #[validate(required, max_length(255))]
     pub title: String,
@@ -114,6 +113,19 @@ pub struct StorePost {
     #[validate(required)]
     #[fill(column = "user_id")]
     pub author: i64,
+}
+
+impl ValidatesRequest for StorePost {
+    async fn authorize(request: &laravel::http::Request) -> laravel::Result<bool> {
+        request.authenticated().await
+    }
+
+    // The author must be the logged-in user, so nobody creates a post in another user's name:
+    // another id is a `422` pointing at `/data/relationships/author`.
+    async fn rules(&self, request: &laravel::http::Request, rules: Rules) -> laravel::Result<Rules> {
+        let user: Option<User> = request.user().await?;
+        Ok(rules.field("author", [Rule::one_of(user.map(|user| user.id.to_string()))]))
+    }
 }
 
 /// `PATCH /posts/{id}`: `Sometimes` fields update only what the document sends.

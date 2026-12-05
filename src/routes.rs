@@ -565,11 +565,16 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// `$actions->withId()->post('publish')` in laravel-json-api. The handler receives the
     /// model, found through [`Resource::scope`] as the show route finds it: an id that names no
     /// resource the request may see is a `404` before the handler runs, once the query parameter
-    /// names are checked. A handler that writes validates the query first, as
-    /// [`action`](Self::action) explains.
+    /// names are checked. The handler authorizes the request itself, as [`action`](Self::action)
+    /// says. A handler that writes and answers with [`JsonApiResponse::resource`] or
+    /// [`JsonApiResponse::collection`] calls [`ActionRequest::validate_query`] for that type
+    /// before writing; one that answers with [`JsonApiResponse::meta`] has nothing to check.
     ///
     /// ```ignore
     /// server.resource::<Post>().action_with_id(Method::POST, "publish", |request: ActionRequest, mut post: Post| async move {
+    ///     if !Post::authorize(Action::Update(&post), request.request()).await? {
+    ///         return Err(JsonApiError::forbidden());
+    ///     }
     ///     request.validate_query::<Post>()?;
     ///     update!(post { published: true }).await?;
     ///     JsonApiResponse::resource(&request, post).await
