@@ -72,14 +72,27 @@ pub trait Resource: Model + Serialize {
     /// the resource was read from, with one more query unless the scope adds no clause, so a
     /// `BelongsTo<User>` that can't be empty still loads; a model whose resource the scope hides
     /// is left without the relation, so a computed attribute can't read it, its linkage reads
-    /// `null` and the resource is left out of `included`. A relationship the application loads
-    /// itself, such as through `.with(..)` here, is checked the same way for its linkage, but
-    /// the model keeps what was loaded: a computed attribute that reads it sees it. So is the
-    /// linkage a `belongs_to` with a declared foreign key reads from a model that doesn't hold
-    /// the relation: `null` when the scope hides the resource it names.
+    /// `null` and the resource is left out of `included`. A to-one relation the application loads
+    /// itself, such as through `.with(..)` here, is checked the same way and, when the scope hides
+    /// its resource, unloaded from the model, which keeps every other relation it holds, even when
+    /// a sparse fieldset leaves the relationship out: this takes [`Relationship::unloads`](crate::Relationship::unloads), which
+    /// [`to_one!`](crate::to_one) sets. A to-one relationship built without it, and a to-many
+    /// relation the application loads itself, keep what was loaded in the model, so a computed
+    /// attribute that reads them sees it; their linkage and `included` still leave out what the
+    /// scope hides. So is the linkage a `belongs_to` with a declared foreign key reads from a model
+    /// that doesn't hold the relation: `null` when the scope hides the resource it names. An error
+    /// the scope returns for the request refuses a relationship whether or not it links a
+    /// resource, so the status never tells.
     ///
     /// A create or an update writes the resource and builds its response in one transaction on
-    /// the resource's connection, so a scope that fails an include rolls the write back.
+    /// the resource's connection, so a scope that fails an include rolls the write back; the
+    /// connections a custom write callback uses are declared with
+    /// [`ResourceRoutes::stores_on`](crate::ResourceRoutes::stores_on) and
+    /// [`ResourceRoutes::writes_on`](crate::ResourceRoutes::writes_on). A scope that reads the
+    /// request body sees it in two shapes on a create or an update: the related ids of the
+    /// document are checked against the related types' scopes before the body is flattened for
+    /// validation, so it reads the document as sent, and the response's includes and linkage load
+    /// after, so it reads the flattened attributes and relationship ids that validation reads.
     ///
     /// # Errors
     ///

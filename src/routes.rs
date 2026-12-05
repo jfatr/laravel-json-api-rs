@@ -8,7 +8,8 @@ use crate::query::IncludeTree;
 use crate::query::QueryParameters;
 use crate::relationship::{BoxFuture, Mode, Relationship};
 use crate::schema::{
-    Action, Context, Naming, Resource, Schema, base_query, connection_of, key_of, parse_key, schema,
+    Action, Context, Naming, Resource, Schema, base_query, connection_of, key_of, parse_key,
+    query_on, schema,
 };
 use laravel::axum::extract::Request as HttpRequest;
 use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
@@ -136,6 +137,7 @@ impl Resources<'_> {
         ResourceRoutes {
             router: &mut *self.router,
             server: Arc::clone(&self.server),
+            writes: Arc::new(Writes::default()),
             model: PhantomData,
         }
     }
@@ -246,22 +248,74 @@ type UpdateFn<M, I> = Arc<dyn Fn(M, I) -> BoxFuture<'static, laravel::Result<M>>
 type DeleteFn<M> = Arc<dyn Fn(M) -> BoxFuture<'static, laravel::Result<()>> + Send + Sync>;
 
 /// The routes of one resource type, to which the write routes are added. The routes are
-/// registered as each method runs, so the value may be dropped at any point.
+/// registered as each method runs, so the value may be dropped at any point, and
+/// [`stores_on`](Self::stores_on) and [`writes_on`](Self::writes_on) apply to the write routes
+/// registered after them.
 pub struct ResourceRoutes<'r, M> {
     router: &'r mut Router,
     server: Arc<Server>,
+    writes: Arc<Writes>,
     model: PhantomData<fn() -> M>,
+}
+
+/// Where the write routes' callbacks write: the connection a create stores the resource on, when
+/// [`ResourceRoutes::stores_on`] names one, and the further connections they write on.
+#[derive(Debug, Default, Clone)]
+struct Writes {
+    stores_on: Option<String>,
+    also: Vec<String>,
 }
 
 impl<M> fmt::Debug for ResourceRoutes<'_, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResourceRoutes")
             .field("server", &self.server)
+            .field("stores_on", &self.writes.stores_on)
+            .field("writes_on", &self.writes.also)
             .finish_non_exhaustive()
     }
 }
 
 impl<M: Resource> ResourceRoutes<'_, M> {
+    /// Create the resource on the connection `connection` in the `POST` route registered after
+    /// this call, instead of the one the model declares (else the default one): `store` creates
+    /// the model there, and a [`store_with`](Self::store_with) callback says with this where it
+    /// creates it. The type's routes must read there for the request, through the model's
+    /// connection or its [`Resource::scope`] (such as a tenant's connection), so the `Location`
+    /// of the created resource leads to it: otherwise the route fails before writing. The create, its response and the check of the document's related ids then
+    /// run where the created resource and its relations live: the related ids are looked up
+    /// where its relations will query, and the create and the response run in one transaction
+    /// on `connection`.
+    ///
+    /// ```ignore
+    /// server.resource::<Post>().stores_on("archive").store::<StorePost>();
+    /// ```
+    #[must_use = "ResourceRoutes applies it to the write routes registered after it"]
+    pub fn stores_on(mut self, connection: impl Into<String>) -> Self {
+        Arc::make_mut(&mut self.writes).stores_on = Some(connection.into());
+        self
+    }
+
+    /// The further connections the callbacks of the write routes registered after this call
+    /// (`store`, `update`, `destroy` and their `_with` forms) write on, besides the resource's
+    /// own. Each runs a transaction around the callback and the response, nested inside the
+    /// resource's, so a failure after the callback, such as a related type's
+    /// [`Resource::scope`] refusing an include, rolls back what the callback wrote there too:
+    /// every query the request runs on a connection with an open transaction joins it. The
+    /// transactions commit one by one, innermost first, so a commit that fails after another
+    /// one committed can't undo it.
+    ///
+    /// ```ignore
+    /// server.resource::<Post>().writes_on(["audit"]).store_with(create_and_audit);
+    /// ```
+    #[must_use = "ResourceRoutes applies it to the write routes registered after it"]
+    pub fn writes_on(mut self, connections: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Arc::make_mut(&mut self.writes)
+            .also
+            .extend(connections.into_iter().map(Into::into));
+        self
+    }
+
     /// Register `POST /type`, which validates the document's attributes and relationships as
     /// `I` and creates the model by filling its columns from `I`.
     ///
@@ -273,11 +327,18 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     where
         I: DeserializeOwned + ValidatesRequest + Fill<M> + Send + 'static,
     {
-        self.store_with(|input: I| CreateBuilder::<M>::new().fill(input))
+        let connection = self.writes.stores_on.clone();
+        self.store_with(move |input: I| {
+            // `query` is `M::query()` without `stores_on`: the model's own connection.
+            let create: CreateBuilder<M> = query_on::<M>(connection.as_deref()).create().into();
+            create.fill(input)
+        })
     }
 
     /// Register `POST /type`, which validates the document as `I` and creates the model with
-    /// `create`.
+    /// `create`. A `create` that writes the model on another connection than the one it declares
+    /// says so with [`stores_on`](Self::stores_on), and one that writes on further connections
+    /// with [`writes_on`](Self::writes_on), so a failure after it rolls those writes back.
     #[allow(clippy::return_self_not_must_use)]
     pub fn store_with<I, F, Fut>(self, create: F) -> Self
     where
@@ -290,11 +351,12 @@ impl<M: Resource> ResourceRoutes<'_, M> {
             let future = create(input).into_future();
             Box::pin(future)
         });
+        let writes = Arc::clone(&self.writes);
         self.router.post(
             &format!("/{}", M::TYPE),
             with_server1(Arc::clone(&self.server), move |server, request: Request| {
-                let create = Arc::clone(&create);
-                async move { store::<M, I>(&server, request, create).await }
+                let (create, writes) = (Arc::clone(&create), Arc::clone(&writes));
+                async move { store::<M, I>(&server, request, create, &writes).await }
             }),
         );
         self
@@ -314,7 +376,8 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     }
 
     /// Register `PATCH /type/{id}`, which validates the document as `I` and updates the
-    /// model with `update`, which returns the updated model.
+    /// model with `update`, which returns the updated model. An `update` that also writes on
+    /// other connections than the model's says so with [`writes_on`](Self::writes_on).
     #[allow(clippy::return_self_not_must_use)]
     pub fn update_with<I, F, Fut>(self, update: F) -> Self
     where
@@ -323,13 +386,16 @@ impl<M: Resource> ResourceRoutes<'_, M> {
         Fut: Future<Output = laravel::Result<M>> + Send + 'static,
     {
         let update: UpdateFn<M, I> = Arc::new(move |model, input| Box::pin(update(model, input)));
+        let writes = Arc::clone(&self.writes);
         self.router.patch(
             &format!("/{}/{{id}}", M::TYPE),
             with_server(
                 Arc::clone(&self.server),
                 move |server, Params(id): Params<String>, request: Request| {
-                    let update = Arc::clone(&update);
-                    async move { update_resource::<M, I>(&server, &id, request, update).await }
+                    let (update, writes) = (Arc::clone(&update), Arc::clone(&writes));
+                    async move {
+                        update_resource::<M, I>(&server, &id, request, update, &writes).await
+                    }
                 },
             ),
         );
@@ -351,7 +417,9 @@ impl<M: Resource> ResourceRoutes<'_, M> {
         })
     }
 
-    /// Register `DELETE /type/{id}`, which deletes the model with `delete`.
+    /// Register `DELETE /type/{id}`, which deletes the model with `delete`. A `delete` that also
+    /// writes on other connections than the model's says so with
+    /// [`writes_on`](Self::writes_on): it then runs in a transaction on each.
     #[allow(clippy::return_self_not_must_use)]
     pub fn destroy_with<F, Fut>(self, delete: F) -> Self
     where
@@ -359,13 +427,14 @@ impl<M: Resource> ResourceRoutes<'_, M> {
         Fut: Future<Output = laravel::Result<()>> + Send + 'static,
     {
         let delete: DeleteFn<M> = Arc::new(move |model| Box::pin(delete(model)));
+        let writes = Arc::clone(&self.writes);
         self.router.delete(
             &format!("/{}/{{id}}", M::TYPE),
             with_server(
                 Arc::clone(&self.server),
                 move |server, Params(id): Params<String>, request: Request| {
-                    let delete = Arc::clone(&delete);
-                    async move { destroy::<M>(&server, &id, &request, delete).await }
+                    let (delete, writes) = (Arc::clone(&delete), Arc::clone(&writes));
+                    async move { destroy::<M>(&server, &id, &request, delete, &writes).await }
                 },
             ),
         );
@@ -626,8 +695,7 @@ async fn show_related<M: Resource>(
     let mut model = find::<M>(id, request).await?;
     authorize(M::authorize(Action::ShowRelated(&model, name), request)).await?;
     relationship
-        .inner
-        .load(std::slice::from_mut(&mut model), name, request, &context)
+        .load_alone(std::slice::from_mut(&mut model), request, &context)
         .await?;
     let (data, included) = relationship
         .inner
@@ -688,12 +756,12 @@ fn require_media_type(request: &Request) -> Result<(), JsonApiError> {
 /// Check the request document's `data` member: a resource object of type `M`, whose id is
 /// `id` for an update and absent for a create, and whose relationship members hold identifiers
 /// of the related type that name existing resources the related type's scope keeps, looked up
-/// where the relations of `parent`, the resource an update writes, query (for a create, where
-/// those of a new `M` will).
+/// where the relations of the resource query: it is, or for a create will be, on
+/// `parent_connection`.
 async fn check_document<M: Resource>(
     request: &Request,
     id: Option<&str>,
-    parent: Option<&M>,
+    parent_connection: Option<&str>,
 ) -> Result<(), JsonApiError> {
     let document = request_document(request)?;
     let data = document
@@ -764,7 +832,7 @@ async fn check_document<M: Resource>(
         }
     }
     if let Some(Value::Object(relationships)) = data.get("relationships") {
-        check_relationships::<M>(relationships, request, parent).await?;
+        check_relationships::<M>(relationships, request, parent_connection).await?;
     }
     Ok(())
 }
@@ -774,11 +842,11 @@ async fn check_document<M: Resource>(
 /// to-one relationship, a list for a to-many one) of the related type, which name existing
 /// resources that the related type's [`Resource::scope`] keeps for the request: a resource the
 /// scope hides, such as another tenant's, does not exist for it. They are looked up where the
-/// relations of `parent` query.
+/// relations of a resource on `parent_connection` query.
 async fn check_relationships<M: Resource>(
     relationships: &Map<String, Value>,
     request: &Request,
-    parent: Option<&M>,
+    parent_connection: Option<&str>,
 ) -> Result<(), JsonApiError> {
     let schema = schema::<M>();
     for (name, member) in relationships {
@@ -800,7 +868,7 @@ async fn check_relationships<M: Resource>(
             data,
             &format!("/data/relationships/{name}/data"),
             request,
-            parent,
+            parent_connection,
             true,
         )
         .await?;
@@ -811,14 +879,14 @@ async fn check_relationships<M: Resource>(
 /// Check the resource linkage `data` of `relationship`, found at `pointer`: one resource
 /// identifier or null for a to-one relationship, a list for a to-many one, of the related type
 /// (`422`), each naming a resource the request can see (`404`), looked up where the relation of
-/// `parent` queries. Unless `must_exist`, an id whose row doesn't exist at all is left out
+/// a resource on `parent_connection` queries. Unless `must_exist`, an id whose row doesn't exist at all is left out
 /// instead, and one the related scope hides is kept for the writer to judge. Returns their ids.
 async fn check_linkage<M: Resource>(
     relationship: &Relationship<M>,
     data: &Value,
     pointer: &str,
     request: &Request,
-    parent: Option<&M>,
+    parent_connection: Option<&str>,
     must_exist: bool,
 ) -> Result<Vec<String>, JsonApiError> {
     let name = &relationship.name;
@@ -873,13 +941,13 @@ async fn check_linkage<M: Resource>(
         // shows it or not, as the PHP package's detach does.
         let absent = relationship
             .inner
-            .missing(ids.clone(), None, parent)
+            .missing(ids.clone(), None, parent_connection)
             .await?;
         return Ok(ids.into_iter().filter(|id| !absent.contains(id)).collect());
     }
     let missing = relationship
         .inner
-        .missing(ids.clone(), Some(request), parent)
+        .missing(ids.clone(), Some(request), parent_connection)
         .await?;
     if let Some(position) = ids.iter().position(|id| missing.contains(id)) {
         return Err(JsonApiError::from_errors(
@@ -1013,6 +1081,7 @@ async fn store<M: Resource, I>(
     server: &Server,
     mut request: Request,
     create: CreateFn<M, I>,
+    writes: &Writes,
 ) -> Result<JsonApiResponse, JsonApiError>
 where
     I: DeserializeOwned + ValidatesRequest + Send,
@@ -1022,11 +1091,21 @@ where
     let (context, tree) =
         Context::for_request::<M>(&single_parameters(&request)?, server.base_url(&request, 1))?;
     authorize(M::authorize(Action::Store, &request)).await?;
-    let connection = M::META.connection;
-    check_document::<M>(&request, None, None).await?;
+    if let Some(name) = writes.stores_on.as_deref() {
+        // The `Location` and the resource's links name it where the type's routes read it.
+        if !reads_on::<M>(&request, name)? {
+            return Err(laravel::Error::msg(format!(
+                "`stores_on(\"{name}\")` creates {} resources on a connection their routes don't read for this request",
+                M::TYPE
+            ))
+            .into());
+        }
+    }
+    let connection = writes.stores_on.as_deref().or(M::META.connection);
+    check_document::<M>(&request, None, connection).await?;
     flatten_input::<M>(&mut request);
     let input = validate::<M, I>(&request).await?;
-    let (location, document) = in_transaction(connection, async {
+    let (location, document) = in_transaction(connection, &writes.also, async {
         let model = create(input).await.map_err(write_error::<M>)?;
         let location = format!(
             "{}/{}/{}",
@@ -1048,6 +1127,7 @@ async fn update_resource<M: Resource, I>(
     id: &str,
     mut request: Request,
     update: UpdateFn<M, I>,
+    writes: &Writes,
 ) -> Result<JsonApiResponse, JsonApiError>
 where
     I: DeserializeOwned + ValidatesRequest + Send,
@@ -1058,10 +1138,10 @@ where
     let model = find::<M>(id, &request).await?;
     authorize(M::authorize(Action::Update(&model), &request)).await?;
     let connection = connection_of(&model).map(str::to_owned);
-    check_document::<M>(&request, Some(id), Some(&model)).await?;
+    check_document::<M>(&request, Some(id), connection.as_deref()).await?;
     flatten_input::<M>(&mut request);
     let input = validate::<M, I>(&request).await?;
-    let document = in_transaction(connection.as_deref(), async {
+    let document = in_transaction(connection.as_deref(), &writes.also, async {
         let model = update(model, input).await.map_err(write_error::<M>)?;
         single(model, &request, &context, &tree).await
     })
@@ -1071,26 +1151,34 @@ where
 
 /// Run `write`, the write of a resource and the response document that follows it, in one
 /// transaction on `connection`, where the resource is written (`None`: the default one), as
-/// upstream's model hydrator does: JSON:API 1.0 asks a request to succeed or fail as a whole,
-/// so a failure after the write, such as a related type's scope refusing an include, rolls the
-/// write back. Every query this task runs on that connection joins the transaction.
-async fn in_transaction<T>(
+/// upstream's model hydrator does, and in one more on each connection of `also` that the
+/// application declared its callback writes on: JSON:API 1.0 asks a request to succeed or fail
+/// as a whole, so a failure after the write, such as a related type's scope refusing an
+/// include, rolls the write back. Every query this task runs on those connections joins their
+/// transactions.
+async fn in_transaction<T: Send>(
     connection: Option<&str>,
-    write: impl Future<Output = Result<T, JsonApiError>>,
+    also: &[String],
+    write: impl Future<Output = Result<T, JsonApiError>> + Send,
 ) -> Result<T, JsonApiError> {
-    let handle = self::connection(connection)?;
+    let handles =
+        ordered(std::iter::once(connection).chain(also.iter().map(|name| Some(name.as_str()))))?;
     // The framework rolls back on an error of its own type: keep the JSON:API error aside and
-    // return it, with its status and source, once the transaction is rolled back.
+    // return it, with its status and source, once the transactions are rolled back.
     let mut failure = None;
-    let result = handle
-        .transaction(async |_| match write.await {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                failure = Some(error);
-                Err(laravel::Error::msg("the write was rolled back"))
+    let result = nest(
+        &handles,
+        Box::pin(async {
+            match write.await {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(laravel::Error::msg("the write was rolled back"))
+                }
             }
-        })
-        .await;
+        }),
+    )
+    .await;
     match (result, failure) {
         (_, Some(error)) => Err(error),
         (Ok(value), None) => Ok(value),
@@ -1098,16 +1186,80 @@ async fn in_transaction<T>(
     }
 }
 
+/// Whether the routes of `M` read, for this request, on the connection named `name`: the model's
+/// own connection (else the default one) through `M::scope`, which may move the query.
+fn reads_on<M: Resource>(request: &Request, name: &str) -> laravel::Result<bool> {
+    let own = M::META.connection.map_or_else(
+        || laravel::db::manager().default_connection_name(),
+        str::to_owned,
+    );
+    // `Builder`'s `Debug` prints the connection: a query that already runs on `name` prints the
+    // same once pinned to it.
+    let reads = M::scope(request, base_query::<M>().connection(own))?;
+    let printed = format!("{reads:?}");
+    Ok(printed == format!("{:?}", reads.connection(name)))
+}
+
+/// The connections named by `names` (`None`: the default one), once each, in name order: every
+/// route that holds transactions on several connections opens them in this one order, so two
+/// requests never each hold one connection while they wait for the other's.
+fn ordered<'a>(
+    names: impl IntoIterator<Item = Option<&'a str>>,
+) -> laravel::Result<Vec<laravel::db::AnyConnection>> {
+    ordered_names(names, &laravel::db::manager().default_connection_name())
+        .iter()
+        .map(|name| laravel::db::connection(name))
+        .collect()
+}
+
+/// `names`, with `None` read as `default`, sorted and without repeats.
+fn ordered_names<'a>(
+    names: impl IntoIterator<Item = Option<&'a str>>,
+    default: &str,
+) -> Vec<String> {
+    let names: std::collections::BTreeSet<String> = names
+        .into_iter()
+        .map(|name| name.unwrap_or(default).to_owned())
+        .collect();
+    names.into_iter().collect()
+}
+
+/// Run `write` inside one transaction on each of `connections`, the first outermost.
+fn nest<'a, T: Send + 'a>(
+    connections: &'a [laravel::db::AnyConnection],
+    write: BoxFuture<'a, laravel::Result<T>>,
+) -> BoxFuture<'a, laravel::Result<T>> {
+    Box::pin(async move {
+        match connections.split_first() {
+            None => write.await,
+            Some((first, rest)) => {
+                first
+                    .transaction(async move |_| nest(rest, write).await)
+                    .await
+            }
+        }
+    })
+}
+
 async fn destroy<M: Resource>(
     _server: &Server,
     id: &str,
     request: &Request,
     delete: DeleteFn<M>,
+    writes: &Writes,
 ) -> Result<JsonApiResponse, JsonApiError> {
     single_parameters(request)?;
     let model = find::<M>(id, request).await?;
     authorize(M::authorize(Action::Destroy(&model), request)).await?;
-    delete(model).await.map_err(write_error::<M>)?;
+    if writes.also.is_empty() {
+        delete(model).await.map_err(write_error::<M>)?;
+    } else {
+        let connection = connection_of(&model).map(str::to_owned);
+        in_transaction(connection.as_deref(), &writes.also, async {
+            delete(model).await.map_err(write_error::<M>)
+        })
+        .await?;
+    }
     Ok(JsonApiResponse::no_content())
 }
 
@@ -1121,13 +1273,7 @@ async fn relationship_document<M: Resource>(
     context: &Context,
 ) -> laravel::Result<Map<String, Value>> {
     relationship
-        .inner
-        .load(
-            std::slice::from_mut(&mut model),
-            &relationship.name,
-            request,
-            context,
-        )
+        .load_alone(std::slice::from_mut(&mut model), request, context)
         .await?;
     let mut document = Map::new();
     document.insert(
@@ -1194,7 +1340,7 @@ async fn write_relationship<M: Resource>(
         data,
         "/data",
         request,
-        Some(&model),
+        connection_of(&model),
         mode != Mode::Detach,
     )
     .await?;
@@ -1204,6 +1350,7 @@ async fn write_relationship<M: Resource>(
     // or after writing, leaves the transaction as an error, so nothing it wrote is kept. A
     // `PATCH` answers what the row stored in this transaction holds: it is read back inside the
     // transaction, which reads the writer, and rendered as the relationship route renders it.
+    // `None` answers `204`.
     let write = async || -> laravel::Result<Option<Map<String, Value>>> {
         if let Err(detail) = relationship
             .inner
@@ -1216,29 +1363,17 @@ async fn write_relationship<M: Resource>(
             return Ok(None);
         }
         let stored = crate::relationship::stored(&model).await?;
+        // JSON:API 1.0 §Responses: 204 when the relationship holds exactly what was requested,
+        // even where the scope keeps part of it out of the answer.
+        if relationship.inner.stored_ids(stored.clone()).await? == requested {
+            return Ok(None);
+        }
         relationship_document(server, relationship, stored, request, &context)
             .await
             .map(Some)
     };
-    let written = match connections.as_slice() {
-        [first] => {
-            connection(first.as_deref())?
-                .transaction(async |_| write().await)
-                .await
-        }
-        [first, second] => {
-            let (first, second) = (
-                connection(first.as_deref())?,
-                connection(second.as_deref())?,
-            );
-            first
-                .transaction(async |_| second.transaction(async |_| write().await).await)
-                .await
-        }
-        _ => {
-            unreachable!("a relationship joins two models, so it writes on one or two connections")
-        }
-    };
+    let handles = ordered(connections.iter().map(Option::as_deref))?;
+    let written = nest(&handles, Box::pin(write())).await;
     let written = written.map_err(|error| match error.downcast_ref::<Refused>() {
         Some(Refused(detail)) => forbidden(detail.clone()),
         None => JsonApiError::from(error),
@@ -1246,31 +1381,7 @@ async fn write_relationship<M: Resource>(
     let Some(document) = written else {
         return Ok(JsonApiResponse::no_content());
     };
-    // JSON:API 1.0 §Responses: 204 when the relationship holds exactly what was requested.
-    if linkage_ids(document.get("data")) == requested {
-        return Ok(JsonApiResponse::no_content());
-    }
     Ok(JsonApiResponse::ok(Value::Object(document)))
-}
-
-/// The connection `name` names, or the default one for `None`.
-fn connection(name: Option<&str>) -> laravel::Result<laravel::db::AnyConnection> {
-    name.map_or_else(laravel::db::default_connection, laravel::db::connection)
-}
-
-/// The ids of a resource linkage: one identifier, a list of them, or null.
-fn linkage_ids(linkage: Option<&Value>) -> HashSet<String> {
-    let id = |identifier: &Value| {
-        identifier
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    match linkage {
-        Some(Value::Array(items)) => items.iter().filter_map(id).collect(),
-        Some(identifier @ Value::Object(_)) => id(identifier).into_iter().collect(),
-        _ => HashSet::new(),
-    }
 }
 
 /// The request body as a JSON:API document: a JSON object (`400` pointing at the whole document,
@@ -1308,4 +1419,17 @@ fn forbidden(detail: String) -> JsonApiError {
         StatusCode::FORBIDDEN,
         [crate::ErrorObject::new(StatusCode::FORBIDDEN, detail)],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ordered_names;
+
+    #[test]
+    fn transactions_open_in_one_order_whatever_the_declaration() {
+        let forward = ordered_names([Some("b"), None, Some("a"), Some("b")], "main");
+        let backward = ordered_names([Some("a"), Some("main"), Some("b")], "main");
+        assert_eq!(forward, ["a", "b", "main"]);
+        assert_eq!(forward, backward);
+    }
 }

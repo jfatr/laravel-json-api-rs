@@ -23,7 +23,7 @@ pub use provider::{JsonApiServiceProvider, service_provider};
 pub use query::{IncludeTree, QueryParameters, SortField};
 #[doc(hidden)]
 pub use relationship::__one;
-pub use relationship::{LoadedMany, LoadedOne, OneValue, Relationship, SyncRelation};
+pub use relationship::{LoadedMany, LoadedOne, OneValue, Relationship, SyncRelation, UnloadOne};
 pub use routes::{ResourceRoutes, Resources, Server};
 pub use schema::{Action, Naming, RenameAll, Resource, Schema};
 pub use sort::Sort;

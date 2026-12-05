@@ -27,6 +27,10 @@ pub type LoadedOne<M, R> = for<'a> fn(&'a M) -> Option<Option<&'a R>>;
 /// Reads a loaded to-many relation: `None` when it isn't loaded.
 pub type LoadedMany<M, R> = for<'a> fn(&'a M) -> Option<&'a [R]>;
 
+/// Unloads a to-one relation from a model, such as `|post| post.user = Default::default()`:
+/// every relation field of `#[model]` is unloaded by default.
+pub type UnloadOne<M> = fn(&mut M);
+
 /// A relationship of a resource type, by its public name.
 ///
 /// Build one with [`to_one!`](crate::to_one) or [`to_many!`](crate::to_many), which read the
@@ -36,6 +40,7 @@ pub type LoadedMany<M, R> = for<'a> fn(&'a M) -> Option<&'a [R]>;
 pub struct Relationship<M> {
     pub(crate) name: String,
     pub(crate) includable: bool,
+    pub(crate) unload: Option<UnloadOne<M>>,
     pub(crate) inner: Arc<dyn AnyRelationship<M>>,
 }
 
@@ -44,6 +49,7 @@ impl<M> Clone for Relationship<M> {
         Self {
             name: self.name.clone(),
             includable: self.includable,
+            unload: self.unload,
             inner: Arc::clone(&self.inner),
         }
     }
@@ -56,7 +62,31 @@ impl<M> fmt::Debug for Relationship<M> {
             .field("type", &self.inner.related_type())
             .field("many", &self.inner.is_many())
             .field("includable", &self.includable)
+            .field("unloads", &self.unload.is_some())
             .finish()
+    }
+}
+
+impl<M> Relationship<M> {
+    /// Load this relationship alone into `models` under the related type's scope, as
+    /// [`AnyRelationship::load`] does, and unload at once a to-one resource the scope hides: no
+    /// other relationship of the response reads the relation.
+    pub(crate) async fn load_alone(
+        &self,
+        models: &mut [M],
+        request: &Request,
+        context: &Context,
+    ) -> laravel::Result<()> {
+        let hidden = self
+            .inner
+            .load(models, &self.name, self.unload.is_some(), request, context)
+            .await?;
+        if let Some(unload) = self.unload {
+            for index in hidden {
+                unload(&mut models[index]);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -257,6 +287,7 @@ impl<M: Resource> Relationship<M> {
         Self {
             name: name.into(),
             includable: true,
+            unload: None,
             inner: Arc::new(Definition {
                 relation,
                 loaded,
@@ -269,6 +300,18 @@ impl<M: Resource> Relationship<M> {
     #[must_use = "Relationship is a builder: use the returned relationship"]
     pub fn not_includable(mut self) -> Self {
         self.includable = false;
+        self
+    }
+
+    /// Unload a to-one relation with `unload`, so a model whose related resource the related
+    /// type's [`Resource::scope`] hides doesn't hold it, whether an include or the application
+    /// loaded it: a computed attribute that reads the relation then finds it unloaded, and every
+    /// other relation of the model stays as it was. [`to_one!`](crate::to_one) sets it. Without
+    /// it, the model keeps a resource the application loaded, which the document still leaves
+    /// out. A to-many relationship ignores it.
+    #[must_use = "Relationship is a builder: use the returned relationship"]
+    pub fn unloads(mut self, unload: UnloadOne<M>) -> Self {
+        self.unload = Some(unload);
         self
     }
 
@@ -290,6 +333,9 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
 
     fn is_many(&self) -> bool;
 
+    /// Whether `model` holds the relation loaded, even empty.
+    fn is_loaded(&self, model: &M) -> bool;
+
     /// The resource linkage of a model that holds the relation `name`, without the related
     /// resources the request's scope hides: `null` for a to-one relation whose resource the scope
     /// hid as it loaded, `None` when it isn't loaded.
@@ -299,27 +345,46 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     /// request. A to-many relation loads only what the scope keeps, with one query. A to-one
     /// relation, which can't be loaded scoped when it can't be empty, loads and then checks its
     /// resources against the scope with one more query, unless the scope adds no clause; a
-    /// model whose resource the scope hides is left without the relation, and `context` records
-    /// it so its linkage reads `null`.
+    /// model whose resource the scope hides is left without the relation, and `context`
+    /// records it so its linkage reads `null`. With `unloads`, the models to unload the relation
+    /// from are returned, for the caller to unload once every relationship is checked; without
+    /// it, such a model gets its copy from before the load back and none is returned.
     fn load<'a>(
         &'a self,
         models: &'a mut [M],
         name: &'a str,
+        unloads: bool,
         request: &'a Request,
         context: &'a Context,
-    ) -> BoxFuture<'a, laravel::Result<()>>;
+    ) -> BoxFuture<'a, laravel::Result<Vec<usize>>>;
 
     /// Check the related resources some model already holds, loaded by the application rather
     /// than by an include, and those a `belongs_to` linkage reads from an unloaded model's
     /// foreign key, against the related type's scope, and record in `context` those it hides, so
-    /// linkage leaves them out. One query per connection, none when there is nothing to check or
-    /// the scope adds no clause.
+    /// linkage leaves them out; with `unloads`, the models holding a to-one resource the scope
+    /// hides are returned, for the caller to unload. One query per connection, none when there is
+    /// nothing to check or the scope adds no clause.
     fn check_loaded<'a>(
         &'a self,
-        models: &'a [M],
+        models: &'a mut [M],
+        name: &'a str,
+        unloads: bool,
         request: &'a Request,
         context: &'a Context,
-    ) -> BoxFuture<'a, laravel::Result<()>>;
+    ) -> BoxFuture<'a, laravel::Result<Vec<usize>>>;
+
+    /// The models that hold loaded a to-one resource the related type's scope hides, for a
+    /// relationship the response neither includes nor shows, for the caller to unload: a computed
+    /// attribute is rendered whatever the fieldset says, so it must not read it. The scope runs
+    /// first whenever a model holds the relation loaded, even empty, so an error it returns
+    /// doesn't tell whether a resource is linked. A to-many relation is left as it is.
+    fn hidden_loaded<'a>(
+        &'a self,
+        models: &'a [M],
+        name: &'a str,
+        request: &'a Request,
+        context: &'a Context,
+    ) -> BoxFuture<'a, laravel::Result<Vec<usize>>>;
 
     /// Add the related resources of `parents`, which hold the relation, to `included`, and
     /// follow the include paths below them.
@@ -354,13 +419,14 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     /// The ids among `ids` that name no related resource: an id that isn't a valid key of the
     /// related model, or whose row doesn't exist or, with a `scope` request, is outside the
     /// related type's [`Resource::scope`]. The rows are looked up on the connection the
-    /// relation of `parent` queries (for a create, the one a new `M`'s relation would). One
-    /// query per thousand ids.
+    /// relation of a parent on `parent_connection` queries (for a create, the connection the
+    /// resource will be created on). One query per thousand ids. With a `scope` request, an error the scope returns for the request
+    /// is returned even when `ids` is empty.
     fn missing<'a>(
         &'a self,
         ids: Vec<String>,
         scope: Option<&'a Request>,
-        parent: Option<&'a M>,
+        parent_connection: Option<&'a str>,
     ) -> BoxFuture<'a, laravel::Result<Vec<String>>>;
 
     /// The input value of a related id from a request document: the related model's key, so
@@ -391,6 +457,10 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     /// The connections a write of `parent`'s relationship runs on, without repeats: the one
     /// `parent` was read from and the one its relation queries (`None` for the default one).
     fn connections(&self, parent: &M) -> Vec<Option<String>>;
+
+    /// The ids of every resource the relationship of `parent` holds, whatever the request's
+    /// scope shows: what a write stored, to tell whether it stored what it was asked for.
+    fn stored_ids(&self, parent: M) -> BoxFuture<'_, laravel::Result<HashSet<String>>>;
 }
 
 /// How a relationship route writes the related resources it receives.
@@ -448,6 +518,48 @@ impl<F, M, R: Resource> Definition<F, M, R> {
     }
 }
 
+impl<F, M, R> Definition<F, M, R>
+where
+    F: Relation<M, Related = R> + IntoEager<M>,
+    M: Resource,
+    R: Resource,
+{
+    /// The models whose loaded to-one resource the request's scope hides, recorded so their
+    /// linkage reads `null`. The caller unloads the relation from them once every relationship
+    /// is checked: another relationship over the same relation reads it until then.
+    async fn hidden_models(
+        &self,
+        models: &[M],
+        name: &str,
+        request: &Request,
+        context: &Context,
+    ) -> laravel::Result<Vec<usize>> {
+        let related: Vec<&R> = models
+            .iter()
+            .filter_map(|model| self.loaded_of(model))
+            .flatten()
+            .collect();
+        if related.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hidden = hidden_ids::<R>(&related, request).await?;
+        let mut holding = Vec::new();
+        for (index, model) in models.iter().enumerate() {
+            let holds_hidden = self
+                .loaded_of(model)
+                .into_iter()
+                .flatten()
+                .any(|related| hidden.contains(&identity(related)));
+            if holds_hidden {
+                context.withhold(M::TYPE, identity(model), name);
+                holding.push(index);
+            }
+        }
+        context.hide(R::TYPE, hidden);
+        Ok(holding)
+    }
+}
+
 /// The most keys one scope check binds, as the framework's eager loads do, so no query exceeds
 /// a database's limit on bound parameters.
 const CHUNK: usize = 1000;
@@ -460,21 +572,73 @@ pub(crate) fn identity<R: Resource>(model: &R) -> (Option<String>, String) {
     )
 }
 
-/// The query of the resources of `R` that the request's scope keeps, on `connection` (`None`: the
-/// one `R` names, else the default one), and whether the scope added a clause that can leave a
-/// row out. The caller picks the connection: where a row was read from, or where a relation will
-/// load. This and [`found_ids`] are the one place that checks resources against the scope by key.
-fn scoped_query<R: Resource>(
+/// What the request's scope shows of a query of related rows on one connection.
+enum Scoped<R> {
+    /// The rows the scope keeps, on that connection, and whether the scope added a clause that
+    /// can leave a row out.
+    Rows {
+        query: Box<Builder<R>>,
+        narrows: bool,
+    },
+    /// The scope moved the query to another connection, so it shows no row on this one.
+    Nowhere,
+}
+
+/// The name of the connection a query of `R` on `connection` runs on: `connection`, else the one
+/// `R` names, else the default one.
+fn connection_name<R: Model>(connection: Option<&str>) -> String {
+    connection.or(R::META.connection).map_or_else(
+        || laravel::db::manager().default_connection_name(),
+        str::to_owned,
+    )
+}
+
+/// `query`, rows of `R` on the connection named `connection`, through the request's scope. This is
+/// the one place that applies `R::scope` to check related rows: a scope may move its query to
+/// another connection, and the rows it then returns are not rows of `connection`.
+fn scope_on<R: Resource>(
     request: &Request,
-    connection: Option<&str>,
-) -> laravel::Result<(Builder<R>, bool)> {
-    let base = query_on::<R>(connection);
+    query: Builder<R>,
+    connection: &str,
+) -> laravel::Result<Scoped<R>> {
+    let base = query.connection(connection);
     // `Builder`'s `Debug` prints the connection and the select (columns, clauses and bindings),
     // not the relations it loads: the same output means the scope can leave no row out.
     let unscoped = format!("{base:?}");
     let scoped = R::scope(request, base)?;
-    let narrows = format!("{scoped:?}") != unscoped;
-    Ok((scoped, narrows))
+    let printed = format!("{scoped:?}");
+    if format!("{:?}", scoped.clone().connection(connection)) != printed {
+        return Ok(Scoped::Nowhere);
+    }
+    Ok(Scoped::Rows {
+        narrows: printed != unscoped,
+        query: Box::new(scoped),
+    })
+}
+
+/// The resources of `R` that the request's scope shows on `connection` (`None`: the one `R`
+/// names, else the default one). The caller picks the connection: where a row was read from, or
+/// where a relation will load. This and [`found_ids`] check resources against the scope by key.
+fn scoped_query<R: Resource>(
+    request: &Request,
+    connection: Option<&str>,
+) -> laravel::Result<Scoped<R>> {
+    scope_on(
+        request,
+        query_on::<R>(None),
+        &connection_name::<R>(connection),
+    )
+}
+
+/// Run the related type's scope for the request once, whatever the relationship holds: its
+/// answer to the request (an error, such as an `abort(403)`) applies to an empty relationship as
+/// to a filled one, so the status of a response never tells whether a resource is linked. It
+/// builds the query and runs none.
+fn probe_scope<M: Model, R: Resource>(
+    request: &Request,
+    parent: Option<&M>,
+) -> laravel::Result<()> {
+    scoped_query::<R>(request, related_connection::<M, R>(parent)).map(drop)
 }
 
 /// The ids among `keys` that `query` finds, CHUNK keys per query.
@@ -509,7 +673,8 @@ async fn hidden_ids<R: Resource>(
 }
 
 /// The identities among `keys`, related rows by connection and key, that `R::scope` hides for
-/// the request: one query per connection, none where the scope adds no clause.
+/// the request: one query per connection, none where the scope adds no clause, and every key of a
+/// connection the scope moves away from.
 async fn hidden_keys<R: Resource>(
     keys: impl IntoIterator<Item = (Option<String>, R::Key)>,
     request: &Request,
@@ -524,10 +689,14 @@ async fn hidden_keys<R: Resource>(
     }
     let mut hidden = HashSet::new();
     for (connection, keys) in groups {
-        let (query, narrows) = scoped_query::<R>(request, connection.as_deref())?;
-        if !narrows {
-            continue;
-        }
+        let query = match scoped_query::<R>(request, connection.as_deref())? {
+            Scoped::Rows { narrows: false, .. } => continue,
+            Scoped::Rows { query, .. } => *query,
+            Scoped::Nowhere => {
+                hidden.extend(keys.into_keys().map(|id| (connection.clone(), id)));
+                continue;
+            }
+        };
         let values: Vec<R::Key> = keys.values().cloned().collect();
         let found = found_ids(&query, &values).await?;
         hidden.extend(
@@ -551,6 +720,10 @@ where
 
     fn is_many(&self) -> bool {
         matches!(self.loaded, Loaded::Many(_))
+    }
+
+    fn is_loaded(&self, model: &M) -> bool {
+        self.loaded_of(model).is_some()
     }
 
     fn linkage(&self, model: &M, name: &str, context: &Context) -> Option<Value> {
@@ -579,12 +752,13 @@ where
         &'a self,
         models: &'a mut [M],
         name: &'a str,
+        unloads: bool,
         request: &'a Request,
         context: &'a Context,
-    ) -> BoxFuture<'a, laravel::Result<()>> {
+    ) -> BoxFuture<'a, laravel::Result<Vec<usize>>> {
         Box::pin(async move {
             if models.is_empty() {
-                return Ok(());
+                return Ok(Vec::new());
             }
             match &self.loaded {
                 Loaded::Many(_) => {
@@ -603,15 +777,21 @@ where
                     if let Some(error) = failure {
                         return Err(error);
                     }
-                    models.load(scoped).await
+                    models.load(scoped).await?;
+                    Ok(Vec::new())
                 }
                 Loaded::One(read) => {
-                    if !scoped_query::<R>(request, None)?.1 {
-                        return models.load(self.relation).await;
-                    }
+                    probe_scope::<M, R>(request, models.first())?;
                     // Loaded unscoped, since a relation that can't be empty fails a load that
-                    // finds no row; a model whose resource the scope hides gets its copy from
-                    // before the load back, so nothing that reads the model sees that resource.
+                    // finds no row, and then checked on the connection each row was read from;
+                    // a model whose resource the scope hides is left without the relation, so
+                    // nothing that reads the model sees that resource.
+                    if unloads {
+                        models.load(self.relation).await?;
+                        return self.hidden_models(models, name, request, context).await;
+                    }
+                    // Without a way to unload the relation, the model gets its copy from before
+                    // the load back.
                     let before = models.to_vec();
                     models.load(self.relation).await?;
                     let related: Vec<&R> = models
@@ -620,20 +800,31 @@ where
                         .collect();
                     let hidden = hidden_ids::<R>(&related, request).await?;
                     if hidden.is_empty() {
-                        return Ok(());
+                        return Ok(Vec::new());
                     }
-                    for (model, original) in models.iter_mut().zip(before) {
+                    let mut restored = Vec::new();
+                    for (index, (model, original)) in models.iter_mut().zip(before).enumerate() {
                         if read(model)
                             .flatten()
                             .is_some_and(|related| hidden.contains(&identity(related)))
                         {
                             *model = original;
                             context.withhold(M::TYPE, identity(model), name);
+                            restored.push(index);
                         }
                     }
-                    // A copy from before the load may hold the resource the application loaded.
+                    // A copy from before the load may hold a resource the application loaded,
+                    // which the scope checks as well.
+                    let held: Vec<&R> = restored
+                        .iter()
+                        .filter_map(|&index| read(&models[index]).flatten())
+                        .collect();
+                    let mut hidden = hidden;
+                    if !held.is_empty() {
+                        hidden.extend(hidden_ids::<R>(&held, request).await?);
+                    }
                     context.hide(R::TYPE, hidden);
-                    Ok(())
+                    Ok(Vec::new())
                 }
             }
         })
@@ -641,18 +832,40 @@ where
 
     fn check_loaded<'a>(
         &'a self,
-        models: &'a [M],
+        models: &'a mut [M],
+        name: &'a str,
+        unloads: bool,
         request: &'a Request,
         context: &'a Context,
-    ) -> BoxFuture<'a, laravel::Result<()>> {
+    ) -> BoxFuture<'a, laravel::Result<Vec<usize>>> {
         Box::pin(async move {
-            let related: Vec<&R> = models
-                .iter()
-                .filter_map(|model| self.loaded_of(model))
-                .flatten()
-                .collect();
-            if !related.is_empty() {
-                context.hide(R::TYPE, hidden_ids::<R>(&related, request).await?);
+            // Only a relationship that shows linkage data could reveal by its status whether
+            // a resource is linked; one that shows only links isn't checked.
+            let shows_data = models.iter().any(|model| {
+                self.loaded_of(model).is_some()
+                    || self
+                        .writer
+                        .as_ref()
+                        .is_some_and(|writer| writer.linkage(model).is_some())
+            });
+            if shows_data {
+                probe_scope::<M, R>(request, models.first())?;
+            }
+            let mut holding = Vec::new();
+            match &self.loaded {
+                Loaded::One(_) if unloads => {
+                    holding = self.hidden_models(models, name, request, context).await?;
+                }
+                _ => {
+                    let related: Vec<&R> = models
+                        .iter()
+                        .filter_map(|model| self.loaded_of(model))
+                        .flatten()
+                        .collect();
+                    if !related.is_empty() {
+                        context.hide(R::TYPE, hidden_ids::<R>(&related, request).await?);
+                    }
+                }
             }
             // The resources a `belongs_to` linkage reads from the foreign key of a model that
             // doesn't hold the relation.
@@ -664,7 +877,25 @@ where
             if !written.is_empty() {
                 context.hide(R::TYPE, hidden_keys::<R>(written, request).await?);
             }
-            Ok(())
+            Ok(holding)
+        })
+    }
+
+    fn hidden_loaded<'a>(
+        &'a self,
+        models: &'a [M],
+        name: &'a str,
+        request: &'a Request,
+        context: &'a Context,
+    ) -> BoxFuture<'a, laravel::Result<Vec<usize>>> {
+        Box::pin(async move {
+            if !matches!(self.loaded, Loaded::One(_))
+                || !models.iter().any(|model| self.loaded_of(model).is_some())
+            {
+                return Ok(Vec::new());
+            }
+            probe_scope::<M, R>(request, models.first())?;
+            self.hidden_models(models, name, request, context).await
         })
     }
 
@@ -746,25 +977,28 @@ where
         &'a self,
         ids: Vec<String>,
         scope: Option<&'a Request>,
-        parent: Option<&'a M>,
+        parent_connection: Option<&'a str>,
     ) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
         Box::pin(async move {
             let keys: Vec<R::Key> = ids
                 .iter()
                 .filter_map(|id| crate::schema::parse_key::<R>(id))
                 .collect();
-            let found: HashSet<String> = if keys.is_empty() {
-                HashSet::new()
-            } else {
-                // Existence is checked even when the scope adds no clause, where the relation will
-                // load: `R`'s own connection, else the parent's (the framework's rule for a related
-                // query).
-                let connection = related_connection::<M, R>(parent);
-                let query = match scope {
-                    Some(request) => scoped_query::<R>(request, connection)?.0,
-                    None => query_on::<R>(connection),
-                };
-                found_ids(&query, &keys).await?
+            // Existence is checked even when the scope adds no clause, where the relation will
+            // load: `R`'s own connection, else the parent's (the framework's rule for a related
+            // query, as `related_connection`).
+            let connection = R::META.connection.or(parent_connection);
+            let found: HashSet<String> = match scope {
+                // The scope runs even with no id, as `probe_scope` does: its answer to the request
+                // (an error) refuses a write that empties the relationship too.
+                Some(request) => match scoped_query::<R>(request, connection)? {
+                    Scoped::Rows { query, .. } if !keys.is_empty() => {
+                        found_ids(&query, &keys).await?
+                    }
+                    _ => HashSet::new(),
+                },
+                None if keys.is_empty() => HashSet::new(),
+                None => found_ids(&query_on::<R>(connection), &keys).await?,
             };
             Ok(ids
                 .into_iter()
@@ -804,6 +1038,19 @@ where
             .filter(|key| seen.insert(key.clone()))
             .collect();
         writer.write(parent, request, mode, keys)
+    }
+
+    fn stored_ids(&self, parent: M) -> BoxFuture<'_, laravel::Result<HashSet<String>>> {
+        Box::pin(async move {
+            let mut models = [parent];
+            models.as_mut_slice().load(self.relation).await?;
+            Ok(self
+                .loaded_of(&models[0])
+                .into_iter()
+                .flatten()
+                .map(|related| key_of(related).to_string())
+                .collect())
+        })
     }
 
     fn connections(&self, parent: &M) -> Vec<Option<String>> {
@@ -877,8 +1124,12 @@ where
         if self.owner_is_key {
             return column_value(Some(key));
         }
-        let query = query_on::<R>(related_connection::<M, R>(Some(parent)));
-        let related = R::scope(request, query)?
+        let connection = connection_name::<R>(related_connection::<M, R>(Some(parent)));
+        let Scoped::Rows { query, .. } = scope_on(request, query_on::<R>(None), &connection)?
+        else {
+            return Err(laravel::Error::msg("a checked related row disappeared"));
+        };
+        let related = (*query)
             .filter(R::META.key.eq(key.clone()))
             .first()
             .await?
@@ -990,7 +1241,10 @@ where
                         .to_owned(),
                 ));
             }
-            if let Some(refusal) = refuse_hidden(mode, request, (self.relation)(parent)).await? {
+            let connection = connection_name::<R>(related_connection::<M, R>(Some(&*parent)));
+            if let Some(refusal) =
+                refuse_hidden(mode, request, (self.relation)(parent), &connection).await?
+            {
                 return Ok(Err(refusal.to_owned()));
             }
             // Every write goes through the relation's own rows (foreign key, filter, connection)
@@ -1069,19 +1323,23 @@ const INCOMPLETE_REPLACE: &str =
 /// To-Many Relationships allows a `403` for a replace the server doesn't allow, such as one of
 /// resources the client hasn't seen). Attaching and removing don't depend on the scope: a removal
 /// unlinks every requested resource that is linked, as the PHP package's detach does. `linked`
-/// is the relation's query of the linked rows.
+/// is the relation's query of the linked rows, which run on the connection named `connection`.
 async fn refuse_hidden<R: Resource>(
     mode: Mode,
     request: &Request,
     linked: Builder<R>,
+    connection: &str,
 ) -> laravel::Result<Option<&'static str>> {
     if mode != Mode::Replace {
         return Ok(None);
     }
-    let visible = R::scope(request, linked.clone())?;
-    Ok(hides_links(linked, visible)
-        .await?
-        .then_some(INCOMPLETE_REPLACE))
+    let refused = match scope_on(request, linked.clone(), connection)? {
+        Scoped::Rows { narrows: false, .. } => false,
+        Scoped::Rows { query, .. } => hides_links(linked, *query).await?,
+        // The scope shows nothing on the relation's connection: any linked row is hidden.
+        Scoped::Nowhere => !keys_in(linked).await?.is_empty(),
+    };
+    Ok(refused.then_some(INCOMPLETE_REPLACE))
 }
 
 /// `parent` as this transaction stores it, read back by key on the connection it was read from:
@@ -1156,8 +1414,11 @@ where
         keys: Vec<R::Key>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>> {
         let relation = (self.relation)(parent);
+        let connection = connection_name::<R>(related_connection::<M, R>(Some(&*parent)));
         Box::pin(async move {
-            if let Some(refusal) = refuse_hidden(mode, request, relation.linked()).await? {
+            if let Some(refusal) =
+                refuse_hidden(mode, request, relation.linked(), &connection).await?
+            {
                 return Ok(Err(refusal.to_owned()));
             }
             if mode == Mode::Detach {
@@ -1247,6 +1508,7 @@ macro_rules! to_one {
         $crate::Relationship::to_one($name, $model::$field, |model: &$model| {
             $crate::__one(model.$field.try_loaded())
         })
+        .unloads(|model: &mut $model| model.$field = ::core::default::Default::default())
     };
     ($name:expr, $model:ident :: $field:ident, foreign_key = $owner:ident :: $column:ident) => {
         $crate::Relationship::belongs_to(
@@ -1255,6 +1517,7 @@ macro_rules! to_one {
             |model: &$model| $crate::__one(model.$field.try_loaded()),
             $owner::$column,
         )
+        .unloads(|model: &mut $model| model.$field = ::core::default::Default::default())
     };
     (
         $name:expr,
@@ -1269,6 +1532,7 @@ macro_rules! to_one {
             $owner::$column,
             $related::$key,
         )
+        .unloads(|model: &mut $model| model.$field = ::core::default::Default::default())
     };
 }
 

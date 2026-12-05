@@ -124,6 +124,10 @@ pub fn routes(route: &mut Router) {
             .update::<UpdatePost>()
             .destroy()
             .update_relationships();
+        // A write callback that also writes on another connection declares it, so a failure
+        // after the write rolls that back too: `stores_on("name")` for the connection a create
+        // stores the resource on, `writes_on(["audit"])` for further ones.
+        // server.resource::<Post>().writes_on(["audit"]).store_with(create_and_audit);
         server.resource::<User>();
         server.resource::<Comment>();
         server.resource::<Tag>();
@@ -277,14 +281,25 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   then checked against the scope, on the connection the post came from, with one more query
   (none when the scope adds no clause), so a `BelongsTo<Post>` that can't be empty still loads.
   The model is then left without a hidden post, so a computed attribute can't read it; its
-  linkage reads `null` and it is left out of `included`. Relationships the application loads
-  itself (a scope's `.with(..)`, a write callback) are checked too, for their linkage only, and
-  so is the linkage a `belongs_to` with a declared `foreign_key` reads from an unloaded model. The
-  scope belongs to the related type: a per-relationship `relatableQuery` on the parent schema has
-  no equivalent yet.
+  linkage reads `null` and it is left out of `included`. A to-one relation the application loads
+  itself (a scope's `.with(..)`, a write callback) is checked too and, when hidden, unloaded from
+  the model, which keeps its other relations, whatever the sparse fieldset asks for (`to_one!`
+  sets `Relationship::unloads`); a to-many
+  relation the application loads itself is checked for its linkage only, and so is the linkage a
+  `belongs_to` with a declared `foreign_key` reads from an unloaded model. A scope that refuses
+  the request (an error) refuses an empty relationship too, so the status never tells whether a
+  resource is linked. A scope that reads the request body sees the document as sent when a
+  write's related ids are checked, and the flattened input that validation reads once the
+  response loads its includes. The scope belongs to the related type: a per-relationship
+  `relatableQuery` on the parent schema has no equivalent yet.
 - **Writes are atomic**: a create or an update writes the resource and builds its response in
   one transaction on the resource's connection, as upstream's model hydrator does, so a failure
-  after the write (a scope refusing an include) rolls it back.
+  after the write (a scope refusing an include) rolls it back. A custom callback that creates the
+  resource on another connection says so with `stores_on("name")` (which `store` follows too, and
+  where a create's related ids are looked up), and one that also writes on other connections with
+  `writes_on(["name"])`: each gets a nested transaction around the callback and the response. They
+  commit one by one, so it isn't a two-phase commit. Both apply to the write routes registered
+  after them.
 - **Links** are on by default; `Server::links(false)` turns every `links` member off (the
   `Location` header of a `201` is still sent), like `jsonapi.links` in the PHP fork.
 
@@ -311,8 +326,30 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Framework errors rendered as JSON:API (`ExceptionParser::renderer()`) | ✓ | ✓ (`service_provider()`, with `.accepts_all()`, `.accepts_json()` and `.accept(..)` for `acceptsAll()`, `acceptsJson()` and `accept()`) |
 | `canEagerLoad(closure)` / per-request `hidden($request)` on fields | ✓ | Partial: `not_includable()` only, fixed per schema |
 | Hash ids, soft deletes, field-level `readOnly`/`fillUsing` | ✓ | — (use the input type and `store_with`/`update_with`) |
+| Custom writes on other connections rolled back with the request | — (one transaction on the model's connection) | ✓ (`stores_on`, `writes_on`) |
 | Attribute names declared per field (`Str::make('ticketNumber', column)`) | ✓ | Partial: names come from the Rust fields through `Naming`; the model's serde `rename_all` is declared with `serde_rename_all` |
 | Multiple servers / versions | ✓ | ✓ (one `Server` per prefix) |
+
+## Changelog
+
+### Unreleased (0.3.0)
+
+- Added `ResourceRoutes::stores_on` and `ResourceRoutes::writes_on`: the connections the write
+  routes registered after them write on, each in a transaction around the write and its
+  response. **Migration:** a `store_with` callback that creates the resource on another
+  connection than the model declares must say `stores_on(..)`, and a `store_with`,
+  `update_with` or `destroy_with` callback that also writes on other connections must say
+  `writes_on([..])`; otherwise those writes are kept when the request fails after them, as in
+  0.2.
+- Added `Relationship::unloads` and `UnloadOne`: `to_one!` sets it, so a to-one resource the
+  related type's `Resource::scope` hides is unloaded from the model, even when the application
+  loaded it. A relationship built with `Relationship::to_one`, `belongs_to` or
+  `belongs_to_owner_key` without it keeps such a resource in the model, as in 0.2.
+- A related type's `Resource::scope` that returns an error now refuses an empty relationship too:
+  an empty to-one in a response, and `data: null` or `data: []` in a relationship write.
+- A scope that moves its query to another connection hides the rows of the connection checked.
+- A relationship `PATCH` answers `204` when the relationship stores exactly the requested
+  resources, even where the related scope keeps some of them out of the answer.
 
 ## Development
 
