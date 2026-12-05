@@ -10,7 +10,7 @@ use crate::schema::{
 use laravel::db::{Builder, Expr, IntoExpr, Values};
 use laravel::http::Request;
 use laravel::model::{
-    Column, ComparableTo, IntoEager, IntoKeys, ManyToMany, Model, ModelList, Relation,
+    Column, ComparableTo, Eager, IntoEager, IntoKeys, ManyToMany, Model, ModelList, Relation,
     UpdateBuilder,
 };
 use serde::Serialize;
@@ -511,9 +511,9 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
         request: &'a Request,
     ) -> BoxFuture<'a, laravel::Result<()>>;
 
-    /// The number of related rows of the query's row that the related type's scope keeps for
-    /// the request, as a subquery.
-    fn count_expr(&self, request: &Request) -> laravel::Result<Expr>;
+    /// The number of related rows of the row of `index` that the related type's scope keeps for
+    /// the request, as a subquery of `index`.
+    fn count_expr(&self, request: &Request, index: &Builder<M>) -> laravel::Result<Expr>;
 
     /// Add the related resources of `parents`, which hold the relation, to `included`, and
     /// follow the include paths below them.
@@ -694,6 +694,83 @@ where
 /// a database's limit on bound parameters.
 const CHUNK: usize = 1000;
 
+impl<F, M, R> Definition<F, M, R>
+where
+    F: Relation<M, Related = R> + IntoEager<M>,
+    M: Resource,
+    R: Resource,
+{
+    /// The relation's eager load under the related type's scope for the request, as a to-many
+    /// relationship's linkage, includes and counts read it.
+    fn scoped(&self, request: &Request) -> laravel::Result<Eager<M, R>> {
+        // The clauses run as `query` builds the load.
+        let mut failure = None;
+        let scoped = self
+            .relation
+            .query(|query| match R::scope(request, query.clone()) {
+                Ok(scoped) => scoped,
+                Err(error) => {
+                    failure = Some(error);
+                    query
+                }
+            });
+        failure.map_or(Ok(scoped), Err)
+    }
+
+    /// Read `read` into `models` once per connection their relation is read on
+    /// ([`related_connection`]), and once for all of them when they share one: the framework
+    /// reads a batch's relation on the connection of its first model, so a batch from several
+    /// connections, such as a custom action's answer, would read the others' related rows on the
+    /// wrong database.
+    async fn by_connection(
+        &self,
+        models: &mut [M],
+        request: &Request,
+        read: Read,
+    ) -> laravel::Result<()> {
+        let mut groups: Vec<(Option<&str>, Vec<usize>)> = Vec::new();
+        for (index, model) in models.iter().enumerate() {
+            let connection = related_connection::<M, R>(Some(model));
+            match groups.iter_mut().find(|(seen, _)| *seen == connection) {
+                Some((_, indexes)) => indexes.push(index),
+                None => groups.push((connection, vec![index])),
+            }
+        }
+        if groups.len() < 2 {
+            return self.read(models, request, read).await;
+        }
+        let groups: Vec<Vec<usize>> = groups.into_iter().map(|(_, indexes)| indexes).collect();
+        for indexes in groups {
+            let mut batch: Vec<M> = indexes.iter().map(|&index| models[index].clone()).collect();
+            self.read(&mut batch, request, read).await?;
+            for (index, model) in indexes.into_iter().zip(batch) {
+                models[index] = model;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read `read` into `models`, which share a connection.
+    async fn read(&self, models: &mut [M], request: &Request, read: Read) -> laravel::Result<()> {
+        match read {
+            Read::Scoped => models.load(self.scoped(request)?).await,
+            Read::Unscoped => models.load(self.relation).await,
+            Read::Count => models.load_count(self.scoped(request)?).await,
+        }
+    }
+}
+
+/// What [`Definition::by_connection`] reads into the models.
+#[derive(Debug, Clone, Copy)]
+enum Read {
+    /// The relation under the related type's scope.
+    Scoped,
+    /// The relation alone.
+    Unscoped,
+    /// The count of the relation under the related type's scope.
+    Count,
+}
+
 /// A loaded model's connection and id: an id names one row only on one connection.
 pub(crate) fn identity<R: Resource>(model: &R) -> (Option<String>, String) {
     (
@@ -721,6 +798,46 @@ fn connection_name<R: Model>(connection: Option<&str>) -> String {
         || laravel::db::manager().default_connection_name(),
         str::to_owned,
     )
+}
+
+/// The name of the connection `query` runs on: the registered connection it names, else the
+/// default one. `Builder` doesn't say where it runs (its `on` field is hidden and its type isn't
+/// exported), so this compares its `Debug` print, which starts with that field, with the print
+/// of the query moved to each registered connection, as [`scope_on`] compares prints. It is
+/// called for count sorts only.
+fn connection_of_query<M>(query: &Builder<M>) -> String {
+    let printed = format!("{query:?}");
+    let manager = laravel::db::manager();
+    manager
+        .connection_names()
+        .into_iter()
+        .find(|name| format!("{:?}", query.clone().connection(name.as_str())) == printed)
+        .unwrap_or_else(|| manager.default_connection_name())
+}
+
+/// Whether `query` already holds the value that `set` (`Builder::limit` or `Builder::offset`)
+/// writes. No public API reads either, so this compares `Debug` prints, as [`scope_on`] does:
+/// setting 7 and then 8 changes the print only in that value, which locates it as `Some(7)`,
+/// and the query holds none when its own print has `None` there. A print of another shape
+/// counts as set, so a change of the framework's print fails count sorts instead of counting
+/// past a limit.
+fn sets<M>(query: &Builder<M>, set: fn(Builder<M>, u64) -> Builder<M>) -> bool {
+    let seven = format!("{:?}", set(query.clone(), 7));
+    let eight = format!("{:?}", set(query.clone(), 8));
+    let Some(at) = seven
+        .bytes()
+        .zip(eight.bytes())
+        .position(|(seven, eight)| seven != eight)
+    else {
+        return true;
+    };
+    let Some(before) = at.checked_sub("Some(".len()) else {
+        return true;
+    };
+    if seven.get(before..at) != Some("Some(") || seven.get(at..at + 2) != Some("7)") {
+        return true;
+    }
+    format!("{query:?}") != format!("{}None{}", &seven[..before], &seven[at + 2..])
 }
 
 /// `query`, rows of `R` on the connection named `connection`, through the request's scope. This is
@@ -892,22 +1009,8 @@ where
             }
             match &self.loaded {
                 Loaded::Many(_) => {
-                    // The clauses run as `query` builds the load, so a failing scope is known
-                    // before any row is read.
-                    let mut failure = None;
-                    let scoped =
-                        self.relation
-                            .query(|query| match R::scope(request, query.clone()) {
-                                Ok(scoped) => scoped,
-                                Err(error) => {
-                                    failure = Some(error);
-                                    query
-                                }
-                            });
-                    if let Some(error) = failure {
-                        return Err(error);
-                    }
-                    models.load(scoped).await?;
+                    // The scope runs as each batch's load is built, before its rows are read.
+                    self.by_connection(models, request, Read::Scoped).await?;
                     Ok(Vec::new())
                 }
                 Loaded::One(read) => {
@@ -917,13 +1020,13 @@ where
                     // a model whose resource the scope hides is left without the relation, so
                     // nothing that reads the model sees that resource.
                     if unloads {
-                        models.load(self.relation).await?;
+                        self.by_connection(models, request, Read::Unscoped).await?;
                         return self.hidden_models(models, name, request, context).await;
                     }
                     // Without a way to unload the relation, the model gets its copy from before
                     // the load back.
                     let before = models.to_vec();
-                    models.load(self.relation).await?;
+                    self.by_connection(models, request, Read::Unscoped).await?;
                     let related: Vec<&R> = models
                         .iter()
                         .filter_map(|model| read(model).flatten())
@@ -1040,37 +1143,75 @@ where
             }
             // The scope constrains the count as it constrains the load (`load`), so the count
             // matches the linkage and includes of the relation.
-            let mut failure = None;
-            let scoped = self
-                .relation
-                .query(|query| match R::scope(request, query.clone()) {
-                    Ok(scoped) => scoped,
-                    Err(error) => {
-                        failure = Some(error);
-                        query
-                    }
-                });
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            models.load_count(scoped).await
+            self.by_connection(models, request, Read::Count).await
         })
     }
 
-    fn count_expr(&self, request: &Request) -> laravel::Result<Expr> {
-        let query = query_on::<R>(None);
-        let unscoped = format!("{query:?}");
-        let scoped = R::scope(request, query)?;
-        // `Builder`'s `Debug` prints the select (columns, clauses and bindings): the same output
-        // means the scope keeps every row. A count subquery takes a condition, not a query, so
-        // a scope that narrows the rows constrains the count by key.
-        if format!("{scoped:?}") == unscoped {
-            return Ok(self.relation.count().into_expr());
+    fn count_expr(&self, request: &Request, index: &Builder<M>) -> laravel::Result<Expr> {
+        // The count is a subquery of the index, so it reads the connection the index runs on,
+        // wherever the parent type's scope and the sorts put it. The relation's rows of a model
+        // read there are where the framework moves the relation's query: the related type's
+        // connection, else that one. So the related rows must live there, and the related scope
+        // must keep them there.
+        let connection = connection_of_query(index);
+        let unsupported = |why: &str| {
+            laravel::Error::msg(format!(
+                "{} can't be sorted by a count of {}: {why}, and the count is a subquery of the \
+                 index, which reads the connection {connection}",
+                M::TYPE,
+                R::TYPE,
+            ))
+        };
+        let elsewhere = || {
+            unsupported(&format!(
+                "{} names another connection or its scope moves its query",
+                R::TYPE
+            ))
+        };
+        if R::META
+            .connection
+            .is_some_and(|related| related != connection)
+        {
+            return Err(elsewhere());
         }
-        Ok(self
-            .relation
-            .count_where(R::META.key.is_in(scoped.select_column(R::META.key)))
-            .into_expr())
+        match scope_on::<R>(request, query_on::<R>(None), &connection)? {
+            Scoped::Nowhere => Err(elsewhere()),
+            // A scope that leaves the query as it is keeps every related row.
+            Scoped::Rows { narrows: false, .. } => Ok(self.relation.count().into_expr()),
+            Scoped::Rows { query, .. } => {
+                // The scope keeps its rows through a separate list of keys, so its own clauses
+                // (a join of the parent's table) can't capture the correlation with the index's
+                // row. A limit or an offset would cut that list for every parent at once, where
+                // the framework's `load_count` drops them, so the sort refuses them.
+                if sets(&query, Builder::limit) || sets(&query, Builder::offset) {
+                    return Err(unsupported(&format!(
+                        "the scope of {} limits or offsets its query",
+                        R::TYPE
+                    )));
+                }
+                // A relation of a type to itself names the outer table with an alias inside its
+                // count, and the framework renames that table's columns in the list of keys too,
+                // while the list still reads the table: the scope's columns would then name the
+                // counted row instead of the listed one.
+                if M::META.table == R::META.table {
+                    return Err(unsupported(&format!(
+                        "the relation relates {} to its own table and the scope of {} narrows \
+                         it",
+                        M::TYPE,
+                        R::TYPE
+                    )));
+                }
+                Ok(self
+                    .relation
+                    .count_where(
+                        R::META
+                            .key
+                            .into_expr()
+                            .is_in(query.unordered().select_column(R::META.key)),
+                    )
+                    .into_expr())
+            }
+        }
     }
 
     fn include<'a>(

@@ -135,17 +135,33 @@ impl Resource for Comment {
             .relationship(to_one!("author", Comment::user))
     }
 
-    /// Hides the comments of the user the `x-hide-commenter` header names.
+    /// Hides the comments of the user the `x-hide-commenter` header names. `x-comment-limit`
+    /// windows the query, `x-comment-order` orders it, and `x-comment-db` moves it to the
+    /// connection it names.
     fn scope(request: &Request, query: db::Builder<Self>) -> laravel::Result<db::Builder<Self>> {
-        Ok(
-            match request
-                .header("x-hide-commenter")
-                .and_then(|user| user.parse::<i64>().ok())
-            {
-                Some(user) => query.filter(Comment::user_id.ne(user)),
-                None => query,
-            },
-        )
+        let query = match request
+            .header("x-hide-commenter")
+            .and_then(|user| user.parse::<i64>().ok())
+        {
+            Some(user) => query.filter(Comment::user_id.ne(user)),
+            None => query,
+        };
+        let query = match request
+            .header("x-comment-limit")
+            .and_then(|limit| limit.parse::<u64>().ok())
+        {
+            Some(limit) => query.limit(limit),
+            None => query,
+        };
+        let query = if request.header("x-comment-order").is_some() {
+            query.order_by(Comment::body.desc())
+        } else {
+            query
+        };
+        Ok(match request.header("x-comment-db") {
+            Some(connection) => query.connection(connection),
+            None => query,
+        })
     }
 }
 

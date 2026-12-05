@@ -48,7 +48,7 @@ async fn seed() -> laravel::Result<()> {
         })
         .await?;
     }
-    for tally_id in [10, 20, 20] {
+    for tally_id in [10, 10, 20] {
         create!(Mark { tally_id }).await?;
     }
     Ok(())
@@ -83,8 +83,8 @@ async fn a_countable_sort_reads_a_key_named_like_its_count_column() {
     app.get("/api/v1/tallies?sort=-marks")
         .await
         .assert_status(200)
-        .assert_json_path("data.0.id", "20")
+        .assert_json_path("data.0.id", "10")
         .assert_json_path("data.0.relationships.marks.meta.count", 2)
-        .assert_json_path("data.1.id", "10")
+        .assert_json_path("data.1.id", "20")
         .assert_json_path("data.1.relationships.marks.meta.count", 1);
 }

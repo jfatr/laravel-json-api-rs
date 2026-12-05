@@ -63,12 +63,12 @@ impl ActionRequest {
         self.base_url.as_deref()
     }
 
-    /// Check the request's `include` paths and sparse fieldsets against `R`, the type of the
-    /// primary data the handler will answer with, as the encoders check them when they encode.
-    /// A handler that writes and answers with [`JsonApiResponse::resource`] or
+    /// Check the request's `include` paths, sparse fieldsets and `withCount` against `R`, the
+    /// type of the primary data the handler will answer with, as the encoders check them when
+    /// they encode. A handler that writes and answers with [`JsonApiResponse::resource`] or
     /// [`JsonApiResponse::collection`] for `R` calls it before writing: those encoders check the
     /// parameters only when they encode, after the write, and a bad `include` must not answer
-    /// `400` once the change is saved. [`JsonApiResponse::meta`] reads neither parameter, so a
+    /// `400` once the change is saved. [`JsonApiResponse::meta`] reads none of them, so a
     /// meta-only answer has nothing to check.
     ///
     /// # Errors
@@ -112,7 +112,8 @@ impl JsonApiResponse {
     /// encodes one, like `DataResponse::make($models)` in laravel-json-api. The models are
     /// neither sorted nor paginated: the handler does that. A model passed more than once is
     /// one resource in `data`, where it first appears, as JSON:API allows each resource once
-    /// in a document.
+    /// in a document. Within one response a type and id name one resource, so the models must
+    /// not mix records of several databases whose ids clash.
     ///
     /// # Errors
     ///

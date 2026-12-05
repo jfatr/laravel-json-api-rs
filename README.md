@@ -264,7 +264,11 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   of that relationship instead of `count`: the PHP `countAs` renames the Eloquent attribute, which
   has no counterpart here, while the member's name is global there (`withCountMetaKey`). Counts
   run one `ModelList::load_count` query per relationship and follow the relation as its linkage
-  and includes load it, under the related type's `Resource::scope` for the request. Like
+  and includes load it, under the related type's `Resource::scope` for the request: they count
+  every related resource the scope's clauses keep, without the scope's order, offset or limit,
+  as the framework's `load_count` does (a scope's limit applies to linkage and includes per
+  parent). Models read from several
+  connections, such as a custom action's answer, are counted and loaded on each one's own. Like
   upstream's eager loads, they're separate queries, so a write between them can make a count
   differ from the included or linked resources. `Sort::with_count("commentsCount", Post::comments)`
   (`SortWithCount`) and `Sort::countable("comments")` / `Sort::countable_as(name, "comments")`
@@ -278,6 +282,19 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   moved out of the query in between drops from the page. The page is read twice because
   laravel-rust 0.2 can't add a column to a model query, nor run a model query's eager loads on
   rows another query read; with either, one statement could read the models and their counts.
+  The statement orders by the count's alias (`json_api_count_<n>`, with more `_` if a column of
+  the model starts with that), and the count is a subquery on the connection the index reads
+  (where the parent type's scope and the sorts put it), so a count sort fails with a `500` when
+  the related rows aren't there: the related type names another connection, or its scope moves
+  its query. The count keeps the related scope's rows through a list of their keys, so a count
+  sort also fails with a `500` when that scope has a limit or an offset (which would cut the list
+  for every parent at once) or changes the query of a relation of a type to its own table, an
+  order included (where the framework renames the table's columns inside the list), and doesn't
+  support a scope grouping by
+  a column other than the key. Every `Sort::countable` selects its count, so it works on a
+  `distinct` index; `Sort::with_count`, like `Sort::custom`, orders by an expression it doesn't
+  select, which PostgreSQL refuses there. The tests run on SQLite: the behaviour of count sorts
+  on PostgreSQL and MySQL follows from those databases' rules, but isn't tested.
   A cursor reads each sorted value from a model column, so a cursor page sorted by either count
   is a `400` on `sort`. The relationship write routes reject `withCount` too, and their
   linkage answers carry no count.

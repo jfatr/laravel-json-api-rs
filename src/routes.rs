@@ -14,9 +14,9 @@ use crate::schema::{
     query_on, schema,
 };
 use laravel::axum::extract::Request as HttpRequest;
-use laravel::db::{AnyRow, Builder, Decode, Expr, FromRow};
+use laravel::db::{AnyRow, Builder, Decode, Expr, FromRow, col};
 use laravel::http::{IntoResponse, Method, Request, Response, StatusCode, header};
-use laravel::model::{CreateBuilder, Fill, UpdateBuilder};
+use laravel::model::{CreateBuilder, Fill, Model, UpdateBuilder};
 use laravel::pagination::Paginator;
 use laravel::routing::{Params, Router};
 use laravel::validation::{InvalidInput, ValidatesRequest};
@@ -799,8 +799,8 @@ async fn index<M: Resource>(
     // The ordering a cursor is sealed for: each sort's direction, name and, for a column sort,
     // the column it orders by, so remapping a sort to another column refuses its old cursors.
     let mut order = Vec::with_capacity(sorts.len());
-    // The countable relationships the page is sorted by, with the count each orders by.
-    let mut sorted_counts = Vec::new();
+    // The relationships the page is sorted by the count of, in the order of their aliases.
+    let mut sorted_relationships: Vec<(&str, &crate::Relationship<M>)> = Vec::new();
     for (index, field) in sorts.iter().enumerate() {
         let sort = schema
             .sorts
@@ -869,22 +869,50 @@ async fn index<M: Resource>(
             }
             ordered.push((&field.name, column));
         }
-        query = sort.apply(query, field.descending, &schema, request)?;
-        // A sort by a countable relationship writes the count it orders by, as
-        // laravel-json-api's `SortCountable` loads it with `withCount`.
+        // A sort by a relationship's count orders by the count the ordering statement selects
+        // once, under an alias, so the expression and its bound values appear once
+        // (PostgreSQL's `distinct` refuses an order by an expression it doesn't select). A
+        // countable relationship also writes that count, as laravel-json-api's `SortCountable`
+        // loads it with `withCount`.
         if let Some(name) = sort.counted_relationship()
             && let Some(relationship) = schema.relationship_named(name)
-            && relationship.is_countable()
         {
-            if !context.counts.iter().any(|counted| counted == name) {
+            if relationship.is_countable() && !context.counts.iter().any(|counted| counted == name)
+            {
                 context.counts.push(name.to_owned());
             }
-            if !sorted_counts.iter().any(|(sorted, _)| sorted == name) {
-                sorted_counts.push((name.to_owned(), relationship.inner.count_expr(request)?));
-            }
+            let position = match sorted_relationships
+                .iter()
+                .position(|(sorted, _)| *sorted == name)
+            {
+                Some(position) => position,
+                None => {
+                    sorted_relationships.push((name, relationship));
+                    sorted_relationships.len() - 1
+                }
+            };
+            let count = col(count_alias::<M>(position));
+            query = query.order_by(if field.descending {
+                count.desc()
+            } else {
+                count.asc()
+            });
+        } else {
+            query = sort.apply(query, field.descending)?;
         }
     }
     let order = order.join(",");
+    // Each count is built for the query every sort has ordered: a count is a subquery of the
+    // index, so it checks the connection the index reads, which a later custom sort may change.
+    let sorted_counts = sorted_relationships
+        .iter()
+        .map(|(name, relationship)| {
+            Ok((
+                (*name).to_owned(),
+                relationship.inner.count_expr(request, &query)?,
+            ))
+        })
+        .collect::<laravel::Result<Vec<_>>>()?;
 
     let url = context
         .base_url
@@ -988,26 +1016,30 @@ async fn read_page<M: Resource>(
     // The published count of a sorted relationship comes from the statement that orders the
     // page, as `SortCountable` reads it with `withCount`: a count of its own could disagree with
     // the order after a concurrent write. The statement selects the model's columns, as the
-    // model query does, so a `distinct` query can still order by them. Its rows are read by
-    // position: the key first, the counts last.
+    // model query does, so a `distinct` query can still order by them, and names each count
+    // with an alias no column of the model has ([`count_alias`]), which the sorts order by. Its
+    // rows are read by position ([`KeyCounts`]).
     let rows = query
         .clone()
         .select_column(M::META.key)
-        .add_select([format!("{}.*", M::META.table)])
+        .add_select(
+            M::META
+                .columns
+                .iter()
+                .map(|column| format!("{}.{}", M::META.table, column.name))
+                .collect::<Vec<_>>(),
+        )
         .add_select(
             sorted
                 .iter()
                 .enumerate()
-                .map(|(index, (_, count))| count.clone().alias(format!("{COUNT_COLUMN}{index}")))
+                .map(|(index, (_, count))| count.clone().alias(count_alias::<M>(index)))
                 .collect::<Vec<_>>(),
         );
     let (rows, page) = match page {
-        None => (rows.get::<KeyCounts<M::Key>>().await?, None),
+        None => (rows.get::<KeyCounts<M>>().await?, None),
         Some((number, size)) => {
-            let paginator = rows
-                .paginate::<KeyCounts<M::Key>>(size)
-                .page(number)
-                .await?;
+            let paginator = rows.paginate::<KeyCounts<M>>(size).page(number).await?;
             let meta = page_meta(&paginator, number, size);
             let last_page = paginator.last_page();
             (
@@ -1024,43 +1056,43 @@ async fn read_page<M: Resource>(
     })
 }
 
-/// The prefix of the columns that hold the counts of an index sorted by countable
-/// relationships, followed by each sorted relationship's position.
-const COUNT_COLUMN: &str = "json_api_count_";
+/// The alias the statement that orders an index sorted by countable relationships selects the
+/// count of the sorted relationship at `position` under, which the sorts order by:
+/// `json_api_count_<position>`, with as many more `_` before the position as it takes for no
+/// column of the model to start with the prefix, so the alias never names a column.
+fn count_alias<M: Model>(position: usize) -> String {
+    let mut prefix = String::from("json_api_count_");
+    while M::META
+        .columns
+        .iter()
+        .any(|column| column.name.starts_with(prefix.as_str()))
+    {
+        prefix.push('_');
+    }
+    format!("{prefix}{position}")
+}
 
 /// A row of the statement that orders an index sorted by countable relationships: the
 /// model's key, the model's columns, then the count of each sorted relationship in the order of
 /// the sorts.
-struct KeyCounts<K> {
-    key: K,
+struct KeyCounts<M: Model> {
+    key: M::Key,
     counts: Vec<u64>,
 }
 
-impl<K: Decode> FromRow for KeyCounts<K> {
+impl<M: Model<Key: Decode>> FromRow for KeyCounts<M> {
     fn from_row(row: &AnyRow) -> laravel::Result<Self> {
-        // Read by position, never by name: the table's columns may have any name, a count
-        // alias's included.
+        // Read by position, never by name: the model's columns may have any name.
         let key = row.try_get(0)?;
-        // The counts are the trailing columns, after the table's own.
-        let names = row.column_names();
-        let sorted = names
-            .last()
-            .and_then(|name| name.strip_prefix(COUNT_COLUMN))
-            .and_then(|index| index.parse::<usize>().ok())
-            .map_or(0, |last| last + 1);
-        let first = names.len().saturating_sub(sorted);
-        if sorted == 0
-            || sorted >= names.len()
-            || names[first..]
-                .iter()
-                .enumerate()
-                .any(|(index, name)| *name != format!("{COUNT_COLUMN}{index}"))
-        {
+        // The counts follow the key and the model's columns.
+        let first = 1 + M::META.columns.len();
+        let total = row.column_names().len();
+        if total <= first {
             return Err(laravel::Error::msg(
                 "a countable sort's row doesn't end with the count columns it selected",
             ));
         }
-        let counts = (first..names.len())
+        let counts = (first..total)
             .map(|index| {
                 // A count is never negative.
                 row.try_get::<i64>(index)
@@ -1084,7 +1116,7 @@ const KEY_CHUNK: usize = 500;
 /// statement.
 async fn counted_models<M: Resource>(
     query: &Builder<M>,
-    rows: Vec<KeyCounts<M::Key>>,
+    rows: Vec<KeyCounts<M>>,
     sorted: &[(String, Expr)],
 ) -> laravel::Result<(Vec<M>, Vec<(String, Vec<u64>)>)> {
     let keys: Vec<M::Key> = rows.iter().map(|row| row.key.clone()).collect();
@@ -1094,7 +1126,10 @@ async fn counted_models<M: Resource>(
             .clone()
             .unordered()
             .offset(0)
-            .limit(chunk.len() as u64)
+            // Replaces a limit of the scope: the keys bound the read, and a join of the scope
+            // may repeat a model's row any number of times. `i64::MAX` is a limit every
+            // supported database accepts.
+            .limit(i64::MAX as u64)
             .find_many(chunk.to_vec())
             .await?;
         found.extend(

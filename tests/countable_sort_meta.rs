@@ -59,6 +59,14 @@ async fn a_countable_sort_reads_its_count_in_the_statement_that_orders_the_page(
     assert_eq!(reads.len(), 1, "{reads:#?}");
     assert!(reads[0].contains("json_api_count_0"), "{reads:#?}");
     assert!(reads[0].contains("order by"), "{reads:#?}");
+    // The count appears once, ordered by its alias, so its bound values appear once too.
+    assert_eq!(reads[0].matches("count(").count(), 1, "{reads:#?}");
+    assert!(
+        reads[0]
+            .replace(['`', '"'], "")
+            .contains("order by json_api_count_0 desc"),
+        "{reads:#?}"
+    );
 }
 
 #[tokio::test]
@@ -168,4 +176,25 @@ async fn a_countable_sort_runs_the_scope_eager_loads() {
         .assert_json_path("data.0.id", "1")
         .assert_json_path("data.0.relationships.author.data.id", "1")
         .assert_json_path("data.0.relationships.comments.meta.count", 2);
+}
+
+#[tokio::test]
+async fn a_countable_sort_lists_the_related_scope_without_a_window() {
+    let app = app();
+    let queries = record(&app).await;
+    app.get("/api/v1/posts?sort=-comments,title")
+        .header("x-hide-commenter", "1")
+        .await
+        .assert_status(200)
+        .assert_json_path("data.0.id", "1")
+        .assert_json_path("data.0.relationships.comments.meta.count", 1);
+
+    // The count keeps the scope's rows through a list of their keys, with no limit or offset,
+    // which MySQL refuses in a list and which would cut the list for every post at once.
+    let reads = comment_reads(&queries);
+    assert_eq!(reads.len(), 1, "{reads:#?}");
+    let statement = reads[0].to_lowercase();
+    assert!(statement.contains(" in ("), "{statement}");
+    assert!(!statement.contains("limit"), "{statement}");
+    assert!(!statement.contains("offset"), "{statement}");
 }

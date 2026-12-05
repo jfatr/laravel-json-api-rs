@@ -1,8 +1,7 @@
 //! Sorts: what each name in the `sort` query parameter orders the index query by.
 
-use crate::schema::{Resource, Schema};
+use crate::schema::Resource;
 use laravel::db::{Builder, col};
-use laravel::http::Request;
 use laravel::model::{Model, Relation};
 use std::{fmt, sync::Arc};
 
@@ -100,9 +99,11 @@ impl<M: Model> Sort<M> {
     /// the count isn't written to the document; use [`Sort::countable`] for that.
     ///
     /// The count is a subquery on the relation alone: the related type's
-    /// [`Resource::scope`](crate::Resource::scope) doesn't constrain it. A cursor can't page
-    /// by a count, so with [`CursorPagination`](crate::CursorPagination) a cursor page sorted by
-    /// it is a `400`.
+    /// [`Resource::scope`](crate::Resource::scope) doesn't constrain it. Like a
+    /// [`Sort::custom`] sort, it orders by an expression the statement doesn't select, which
+    /// PostgreSQL refuses on an index whose scope adds `distinct`; [`Sort::countable`] selects
+    /// its count. A cursor can't page by a count, so with
+    /// [`CursorPagination`](crate::CursorPagination) a cursor page sorted by it is a `400`.
     pub fn with_count<F: Relation<M>>(name: impl Into<String>, relation: F) -> Self {
         let mut sort = Self::custom(name, move |query, descending| {
             let count = relation.count();
@@ -159,33 +160,18 @@ impl<M: Model> Sort<M> {
 }
 
 impl<M: Resource> Sort<M> {
-    /// Order `query` by this sort. A [`Sort::countable`] sort counts the related resources
-    /// that the related type's scope keeps for `request`.
-    pub(crate) fn apply(
-        &self,
-        query: Builder<M>,
-        descending: bool,
-        schema: &Schema<M>,
-        request: &Request,
-    ) -> laravel::Result<Builder<M>> {
+    /// Order `query` by this sort. The index orders a [`Sort::countable`] sort by the count it
+    /// selects under an alias, when the schema declares its relationship; this answers the
+    /// sort of a relationship the schema doesn't declare.
+    pub(crate) fn apply(&self, query: Builder<M>, descending: bool) -> laravel::Result<Builder<M>> {
         match &self.order {
             Order::Apply(apply) => Ok(apply(query, descending)),
-            Order::Countable(name) => {
-                let relationship = schema.relationship_named(name).ok_or_else(|| {
-                    laravel::Error::msg(format!(
-                        "the {} sort of {} counts the {name} relationship, which the schema \
-                         doesn't declare",
-                        self.name,
-                        M::TYPE
-                    ))
-                })?;
-                let count = relationship.inner.count_expr(request)?;
-                Ok(query.order_by(if descending {
-                    count.desc()
-                } else {
-                    count.asc()
-                }))
-            }
+            Order::Countable(name) => Err(laravel::Error::msg(format!(
+                "the {} sort of {} counts the {name} relationship, which the schema doesn't \
+                 declare",
+                self.name,
+                M::TYPE
+            ))),
         }
     }
 }

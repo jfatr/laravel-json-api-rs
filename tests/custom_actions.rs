@@ -4,14 +4,14 @@
 #![allow(missing_docs)]
 
 mod common;
-use common::{User, migrations, seed};
+use common::{Comment, User, migrations, seed};
 use laravel::Application;
 use laravel::db;
 use laravel::http::{Method, Request};
-use laravel::model::{BelongsTo, model, update};
+use laravel::model::{BelongsTo, HasMany, model, update};
 use laravel::testing::prelude::*;
 use laravel_json_api::{
-    ActionRequest, JsonApiError, JsonApiResponse, Resource, Schema, Server, to_one,
+    ActionRequest, JsonApiError, JsonApiResponse, Resource, Schema, Server, to_many, to_one,
 };
 use serde_json::{Map, Value};
 
@@ -25,6 +25,8 @@ pub struct Article {
     pub published: bool,
     #[belongs_to]
     pub user: BelongsTo<User>,
+    #[has_many(foreign_key = "post_id")]
+    pub remarks: HasMany<Comment>,
 }
 
 fn map(value: Value) -> Map<String, Value> {
@@ -41,6 +43,7 @@ impl Resource for Article {
         Schema::new()
             .hidden(["user_id"])
             .relationship(to_one!("author", Article::user))
+            .relationship(to_many!("remarks", Article::remarks).countable())
             .meta(|article: &Article, request: &Request| {
                 if article.published {
                     map(json!({ "state": "live", "viewer": request.header("x-viewer") }))
@@ -315,4 +318,41 @@ async fn a_collection_holds_each_resource_once() {
         .assert_json_path("data.0.id", "1")
         .assert_json_path("data.1.id", "3")
         .assert_json_count_at("included", 2);
+}
+
+#[tokio::test]
+async fn a_collection_writes_the_counts_with_count_asks_for() {
+    // Article 1 has two comments and article 3 one; the repeated article 1 is one resource,
+    // with its own count.
+    app()
+        .get("/api/v1/articles/-actions/repeated?withCount=remarks")
+        .await
+        .assert_ok()
+        .assert_json_count_at("data", 2)
+        .assert_json_path("data.0.id", "1")
+        .assert_json_path("data.0.relationships.remarks.meta.count", 2)
+        .assert_json_path("data.1.id", "3")
+        .assert_json_path("data.1.relationships.remarks.meta.count", 1);
+}
+
+#[tokio::test]
+async fn a_resource_writes_the_counts_with_count_asks_for() {
+    app()
+        .get("/api/v1/articles/1/preview?withCount=remarks")
+        .await
+        .assert_ok()
+        .assert_json_path("data.relationships.remarks.meta.count", 2);
+}
+
+#[tokio::test]
+async fn a_bad_with_count_answers_400_before_the_action_writes() {
+    let app = app();
+    app.post("/api/v1/articles/2/-actions/publish?withCount=author")
+        .header("x-role", "editor")
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.parameter", "withCount");
+    app.get("/api/v1/articles/2")
+        .await
+        .assert_json_path("data.attributes.published", false);
 }
