@@ -78,13 +78,18 @@ impl Resource for Post {
     }
 
     async fn authorize(action: Action<'_, Self>, request: &laravel::http::Request) -> laravel::Result<bool> {
+        // Decide from the logged-in user (`User` implements `laravel::auth::Authenticatable`),
+        // never from a header or anything else the client sends.
         Ok(match action {
-            Action::Store
-            | Action::Update(_)
-            | Action::Destroy(_)
-            | Action::UpdateRelationship(..)
-            | Action::AttachRelationship(..)
-            | Action::DetachRelationship(..) => request.header("x-role") == Some("admin"),
+            Action::Store => request.authenticated().await?,
+            Action::Update(post)
+            | Action::Destroy(post)
+            | Action::UpdateRelationship(post, _)
+            | Action::AttachRelationship(post, _)
+            | Action::DetachRelationship(post, _) => {
+                let user: Option<User> = request.user().await?;
+                user.is_some_and(|user| user.id == post.user_id)
+            }
             _ => true,
         })
     }
