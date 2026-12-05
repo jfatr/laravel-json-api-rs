@@ -19,6 +19,7 @@ use laravel::http::{IntoResponse, Method, Request, Response, StatusCode, header}
 use laravel::model::{CreateBuilder, Fill, UpdateBuilder};
 use laravel::routing::{Params, Router};
 use laravel::validation::{InvalidInput, ValidatesRequest};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::{collections::HashSet, fmt, future::Future, marker::PhantomData, sync::Arc};
@@ -91,6 +92,21 @@ impl Server {
     }
 }
 
+/// The `{id}` parameter of a route, read by name: a group the server is mounted under may
+/// capture parameters of its own (`/tenants/{tenant}`), which a positional read would take.
+#[derive(Deserialize)]
+struct IdParameter {
+    id: String,
+}
+
+/// The `{id}` and `{relationship}` parameters of a relationship route, read by name as
+/// [`IdParameter`] reads `{id}`.
+#[derive(Deserialize)]
+struct RelationshipParameters {
+    id: String,
+    relationship: String,
+}
+
 /// Registers the resources of one [`Server`].
 #[derive(Debug)]
 pub struct Resources<'r> {
@@ -114,7 +130,7 @@ impl Resources<'_> {
             &format!("/{kind}/{{id}}"),
             with_server(
                 Arc::clone(server),
-                |server, Params(id): Params<String>, request: Request| async move {
+                |server, Params(IdParameter { id }): Params<IdParameter>, request: Request| async move {
                     show::<M>(&server, &id, &request).await
                 },
             ),
@@ -123,7 +139,12 @@ impl Resources<'_> {
             &format!("/{kind}/{{id}}/relationships/{{relationship}}"),
             with_server(
                 Arc::clone(server),
-                |server, Params((id, name)): Params<(String, String)>, request: Request| async move {
+                |server,
+                 Params(RelationshipParameters {
+                     id,
+                     relationship: name,
+                 }): Params<RelationshipParameters>,
+                 request: Request| async move {
                     show_relationship::<M>(&server, &id, &name, &request).await
                 },
             ),
@@ -132,7 +153,12 @@ impl Resources<'_> {
             &format!("/{kind}/{{id}}/{{relationship}}"),
             with_server(
                 Arc::clone(server),
-                |server, Params((id, name)): Params<(String, String)>, request: Request| async move {
+                |server,
+                 Params(RelationshipParameters {
+                     id,
+                     relationship: name,
+                 }): Params<RelationshipParameters>,
+                 request: Request| async move {
                     show_related::<M>(&server, &id, &name, &request).await
                 },
             ),
@@ -405,7 +431,7 @@ impl<M: Resource> ResourceRoutes<'_, M> {
             &format!("/{}/{{id}}", M::TYPE),
             with_server(
                 Arc::clone(&self.server),
-                move |server, Params(id): Params<String>, request: Request| {
+                move |server, Params(IdParameter { id }): Params<IdParameter>, request: Request| {
                     let (update, writes) = (Arc::clone(&update), Arc::clone(&writes));
                     async move {
                         update_resource::<M, I>(&server, &id, request, update, &writes).await
@@ -446,7 +472,7 @@ impl<M: Resource> ResourceRoutes<'_, M> {
             &format!("/{}/{{id}}", M::TYPE),
             with_server(
                 Arc::clone(&self.server),
-                move |server, Params(id): Params<String>, request: Request| {
+                move |server, Params(IdParameter { id }): Params<IdParameter>, request: Request| {
                     let (delete, writes) = (Arc::clone(&delete), Arc::clone(&writes));
                     async move { destroy::<M>(&server, &id, &request, delete, &writes).await }
                 },
@@ -493,7 +519,12 @@ impl<M: Resource> ResourceRoutes<'_, M> {
         let route = |mode: Mode| {
             with_server(
                 Arc::clone(&self.server),
-                move |server, Params((id, name)): Params<(String, String)>, request: Request| async move {
+                move |server,
+                      Params(RelationshipParameters {
+                          id,
+                          relationship: name,
+                      }): Params<RelationshipParameters>,
+                      request: Request| async move {
                     write_relationship::<M>(&server, &id, &name, &request, mode).await
                 },
             )
@@ -594,7 +625,7 @@ impl<M: Resource> ResourceRoutes<'_, M> {
             &path,
             with_server(
                 Arc::clone(&self.server),
-                move |server, Params(id): Params<String>, request: Request| {
+                move |server, Params(IdParameter { id }): Params<IdParameter>, request: Request| {
                     let handler = Arc::clone(&handler);
                     async move {
                         // The query string is checked before the lookup, as `show` does.
@@ -1111,7 +1142,9 @@ async fn show_relationship<M: Resource>(
     }
     // Validates `fields`, though this route answers resource identifiers, and records the
     // related resources the related type's scope hides.
-    let (context, _) = relationship.inner.related_context(request, &parameters, None)?;
+    let (context, _) = relationship
+        .inner
+        .related_context(request, &parameters, None)?;
     let model = find::<M>(id, request).await?;
     authorize(M::authorize(
         Action::ShowRelationship(&model, name),
@@ -1698,7 +1731,9 @@ async fn write_relationship<M: Resource>(
             "Relationship routes do not support include.",
         ));
     }
-    let (context, _) = relationship.inner.related_context(request, &parameters, None)?;
+    let (context, _) = relationship
+        .inner
+        .related_context(request, &parameters, None)?;
     let mut model = find::<M>(id, request).await?;
     let action = match mode {
         Mode::Replace => Action::UpdateRelationship(&model, name),

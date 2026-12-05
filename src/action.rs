@@ -102,7 +102,8 @@ impl JsonApiResponse {
         model: M,
     ) -> Result<Self, JsonApiError> {
         let (context, tree) = request.context::<M>()?;
-        let (data, included) = encoder::compound(vec![model], &tree, &request.request, &context).await?;
+        let (data, included) =
+            encoder::compound(vec![model], &tree, &request.request, &context).await?;
         let data = data.into_iter().next().unwrap_or(Value::Null);
         Ok(Self::ok(Value::Object(document(data, included))))
     }
