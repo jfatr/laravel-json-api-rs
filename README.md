@@ -58,6 +58,7 @@ impl Resource for Post {
             // For a `#[belongs_to(owner_key = ..)]` relation, name the related column too:
             // `to_one!("editor", Post::editor, foreign_key = Post::editor_code, owner_key = User::code)`.
             .relationship(to_many!("comments", Post::comments, foreign_key = Comment::post_id))
+            // Likewise `local_key = Post::code` for a `#[has_many(local_key = ..)]` relation.
             .relationship(belongs_to_many!("tags", Post::tags))
             .filter(Filter::where_id_in())
             .filter(Filter::where_("published", Post::published))
@@ -224,11 +225,16 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   and the PHP package's `UpdateRelationship`, `AttachRelationship` and `DetachRelationship`
   actions. laravel-rust doesn't publish a relation's foreign key, so a relationship says how it
   is written: `belongs_to_many!` writes the join table through the relation's `attach` (which
-  skips resources already linked) and `detach`; `to_one!(.., foreign_key = Post::user_id)` sets the parent's
+  skips resources already linked) and `detach`. Like the PHP package, `attach` reads the linked
+  rows and then inserts the missing ones, so two requests that link the same resource at the
+  same time can both insert it: give the join table a unique key on its two columns
+  (`table.unique(["post_id", "tag_id"])`) to keep links distinct (the losing request then fails
+  with the database's error, which the crate doesn't turn into a success); `to_one!(.., foreign_key = Post::user_id)` sets the parent's
   column through the model's update (hooks, events, `updated_at`), to `NULL` for `null` when it
   is an `Option` (add `owner_key = User::code` for a `#[belongs_to(owner_key = ..)]` relation);
   `to_many!(.., foreign_key = Comment::post_id)` sets the related rows' column to the parent's
-  key, and to `NULL` for the rows it removes, as mass updates without hooks or events, on the
+  key (add `local_key = Post::code` for a `#[has_many(local_key = ..)]` relation, which answers
+  `403` while the parent's column is `NULL`), and to `NULL` for the rows it removes, as mass updates without hooks or events, on the
   rows of the relation. A relationship declared without one answers `403`, and so do
   `POST`/`DELETE` on a to-one relationship, removals that a non-`Option` column can't express,
   a `PATCH` of a to-many relationship that holds resources the related scope hides (it can't be
@@ -268,7 +274,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Authorizers per action, including related/relationship reads | ✓ | ✓ (`Resource::authorize`) |
 | `indexQuery` / `relatableQuery` scoping | ✓ | Partial: `Resource::scope` applies to every lookup of the type, not yet to included or related resources |
 | Store / update / destroy with validation and `source.pointer` | ✓ | ✓ |
-| Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | ✓ (`update_relationships`; `belongs_to_many!`, or a declared `foreign_key` for `belongs_to`, with `owner_key` when the relation has one, and `has_many`) |
+| Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | ✓ (`update_relationships`; `belongs_to_many!`, or a declared `foreign_key` for `belongs_to`, with `owner_key` when the relation has one, and `has_many`, with `local_key` when the relation has one) |
 | Related identifiers in a request document checked for type (`422`) and existence (`404`) | ✓ | ✓ |
 | Linkage of an unloaded `belongs_to` from its foreign key | ✓ | ✓ with a declared `foreign_key` that holds the related key (otherwise, and with `owner_key`, linkage only when loaded) |
 | `withCount` / countable relationships, meta per resource | ✓ | — |

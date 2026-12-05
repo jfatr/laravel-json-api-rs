@@ -157,7 +157,8 @@ impl<M: Resource> Relationship<M> {
     /// `filter`, on the connection the model was read from) as the related type's
     /// [`Resource::scope`] sees it; replacing one that holds rows the scope hides answers
     /// `403`, since it can't be complete. Replacing or attaching sets the column of the related rows
-    /// to this resource's key, so the relation must refer to the parent's key (no `local_key`);
+    /// to this resource's key, so the relation must refer to the parent's key: for a
+    /// `#[has_many(local_key = ..)]` relation use [`has_many_local_key`](Self::has_many_local_key);
     /// replacing or detaching sets the column of the rows it removes to `NULL`, which needs an
     /// `Option` column (otherwise removing answers `403`). These are mass updates: they run no
     /// model hooks or events. [`to_many!`](crate::to_many) with `foreign_key = ..` builds it.
@@ -179,6 +180,41 @@ impl<M: Resource> Relationship<M> {
             Some(Box::new(HasManyWriter {
                 relation,
                 foreign_key,
+                local_key: M::META.key,
+            })),
+        )
+    }
+
+    /// A writable to-many relationship through a `#[has_many(local_key = ..)]` relation, whose
+    /// foreign key `foreign_key` of the related model holds the column `local_key` of this
+    /// model, such as
+    /// `Relationship::has_many_local_key("comments", Post::comments, |post| post.comments.try_loaded(), Comment::post_code, Post::code)`.
+    ///
+    /// Writes like [`has_many`](Self::has_many), setting the column of the related rows to this
+    /// resource's `local_key` value; replacing or attaching answers `403` while that value is
+    /// `NULL`, since no row can refer to it. [`to_many!`](crate::to_many) with
+    /// `foreign_key = .., local_key = ..` builds it.
+    pub fn has_many_local_key<F, R, T, L>(
+        name: impl Into<String>,
+        relation: F,
+        loaded: LoadedMany<M, R>,
+        foreign_key: Column<R, T>,
+        local_key: Column<M, L>,
+    ) -> Self
+    where
+        F: Relation<M, Related = R> + IntoEager<M> + Fn(&M) -> Builder<R>,
+        R: Resource,
+        T: DeserializeOwned + IntoExpr + ComparableTo<T> + Send + Sync + 'static,
+        L: Serialize + Send + Sync + 'static,
+    {
+        Self::new(
+            name,
+            relation,
+            Loaded::Many(loaded),
+            Some(Box::new(HasManyWriter {
+                relation,
+                foreign_key,
+                local_key,
             })),
         )
     }
@@ -658,13 +694,15 @@ where
     }
 }
 
-/// A `#[has_many]` relation, written through the related rows' foreign key column.
-struct HasManyWriter<F, R, T> {
+/// A `#[has_many]` relation, written through the related rows' foreign key column, which holds
+/// the parent's `local_key`.
+struct HasManyWriter<F, M, R, T, L> {
     relation: F,
     foreign_key: Column<R, T>,
+    local_key: Column<M, L>,
 }
 
-impl<F, R: Resource, T> HasManyWriter<F, R, T>
+impl<F, M, R: Resource, T, L> HasManyWriter<F, M, R, T, L>
 where
     T: DeserializeOwned + IntoExpr + ComparableTo<T> + Send + Sync + 'static,
 {
@@ -687,12 +725,13 @@ where
     }
 }
 
-impl<M, R, F, T> Writer<M, R> for HasManyWriter<F, R, T>
+impl<M, R, F, T, L> Writer<M, R> for HasManyWriter<F, M, R, T, L>
 where
     M: Resource,
     R: Resource,
     F: Fn(&M) -> Builder<R> + Send + Sync,
     T: DeserializeOwned + IntoExpr + ComparableTo<T> + Send + Sync + 'static,
+    L: Serialize + Send + Sync + 'static,
 {
     fn write<'a>(
         &'a self,
@@ -702,6 +741,16 @@ where
         keys: Vec<R::Key>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>> {
         Box::pin(async move {
+            // The value the related rows' foreign key holds, checked before any write: a `NULL`
+            // local key matches no row, so writing it would only take rows from their owner.
+            let local = serde_json::to_value(column_of(&*parent, self.local_key))
+                .map_err(laravel::Error::from)?;
+            if mode != Mode::Detach && !keys.is_empty() && local.is_null() {
+                return Ok(Err(
+                    "The relationship cannot be modified: the resource has no value for the relation's local key."
+                        .to_owned(),
+                ));
+            }
             if let Some(refusal) =
                 refuse_hidden(mode, &keys, request, (self.relation)(parent)).await?
             {
@@ -721,9 +770,7 @@ where
                 }
             }
             if mode != Mode::Detach && !keys.is_empty() {
-                let owner: Option<T> = column_value(Some(key_of(&*parent)))?;
-                let owner =
-                    owner.ok_or_else(|| laravel::Error::msg("a key never converts to NULL"))?;
+                let owner: T = serde_json::from_value(local).map_err(laravel::Error::from)?;
                 let query = query_on::<R>(related_connection::<M, R>(Some(&*parent)));
                 R::scope(request, query)?
                     .filter(R::META.key.is_in(keys))
@@ -951,7 +998,9 @@ macro_rules! to_one {
 ///
 /// `to_many!("comments", Post::comments, foreign_key = Comment::post_id)` declares the foreign
 /// key of a `#[has_many]` relation on the related model, which makes the relationship writable
-/// ([`Relationship::has_many`]). For a `#[belongs_to_many]` relation use
+/// ([`Relationship::has_many`]). Add `local_key = Post::code` for a
+/// `#[has_many(local_key = ..)]` relation ([`Relationship::has_many_local_key`]). For a
+/// `#[belongs_to_many]` relation use
 /// [`belongs_to_many!`](crate::belongs_to_many).
 #[macro_export]
 macro_rules! to_many {
@@ -966,6 +1015,20 @@ macro_rules! to_many {
             $model::$field,
             |model: &$model| model.$field.try_loaded(),
             $related::$column,
+        )
+    };
+    (
+        $name:expr,
+        $model:ident :: $field:ident,
+        foreign_key = $related:ident :: $column:ident,
+        local_key = $owner:ident :: $key:ident
+    ) => {
+        $crate::Relationship::has_many_local_key(
+            $name,
+            $model::$field,
+            |model: &$model| model.$field.try_loaded(),
+            $related::$column,
+            $owner::$key,
         )
     };
 }
