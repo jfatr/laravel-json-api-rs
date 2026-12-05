@@ -272,16 +272,19 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   the name of a column of the model (`user.id` is read as `user_id`) is a `400` on `sort` too. These `sort` checks apply only when the request pages by cursor:
   an `.only_when_requested()` index sorts an unpaginated request by them. A `Sort::custom` must order by columns, not expressions, and not by the key
   unless the pagination uses `.without_key_sort()`: the library can't see what it orders by.
+  For the same reason, the orders a `Resource::scope` adds, which lead the cursor's ordering, must
+  be the same for every request to the index and must order neither by the key (unless the
+  pagination uses `.without_key_sort()`) nor by a column a sort orders by.
   Cursors are opaque, as upstream: `page[after]` takes the cursor of the `next` link and
   `page[before]` that of the `prev` link. Each wraps the framework's cursor with the index (the host
-  and path it's mounted at, an outer route group's domain and prefix included), sort order and direction it belongs to, encrypted and authenticated with the application's `APP_KEY`
+  and path it's mounted at, an outer route group's domain and prefix included), sort order (with the column each `Sort::column` orders by) and direction it belongs to, encrypted and authenticated with the application's `APP_KEY`
   (`laravel::crypt`) and written in URL-safe base64, so the application needs a key. `meta.page`
   holds `perPage`, `from`, `to`, `hasMore` and, with `.with_total()` or
   `.with_total_on_first_page()`, `total`; `links` hold `first`, `prev` and `next`, never `last`.
   `.with_after_key(..)`, `.with_before_key(..)` and `.with_limit_key(..)` rename the parameters,
   and `.max_limit(..)` bounds `page[limit]` (250 by default; a larger default is lowered to it).
   Differences with upstream: a cursor this index didn't write (another type, server, host,
-  route group, sort order or direction), or one sent under the other name is a `400` naming the parameter (laravel-rust alone
+  route group, sort order or direction; a scope's orders aren't part of it, see above), or one sent under the other name is a `400` naming the parameter (laravel-rust alone
   would answer the first page, and an upstream cursor can be edited by the client); `from` and
   `to` are `null` when no page lies in that direction; and a `page[before]` response links `next`
   too. When a request sends both cursors, `page[before]` wins, as upstream.

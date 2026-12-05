@@ -590,6 +590,9 @@ async fn index<M: Resource>(
     let mut ordered: Vec<(&str, String)> = Vec::new();
     // Whether a sort orders by the model's own key, which then needs no tie-breaker.
     let mut key_sorted = false;
+    // The ordering a cursor is sealed for: each sort's direction, name and, for a column sort,
+    // the column it orders by, so remapping a sort to another column refuses its old cursors.
+    let mut order = Vec::with_capacity(sorts.len());
     for (index, field) in sorts.iter().enumerate() {
         let sort = schema
             .sorts
@@ -608,6 +611,11 @@ async fn index<M: Resource>(
                 format!("Sort parameter {} is repeated.", field.name),
             ));
         }
+        let direction = if field.descending { "-" } else { "" };
+        order.push(match &sort.column {
+            Some(column) => format!("{direction}{}={column}", field.name),
+            None => format!("{direction}{}", field.name),
+        });
         if let Some(source) = &sort.column {
             let own = own_column::<M>(source);
             if own == Some(M::META.key.name()) {
@@ -644,11 +652,7 @@ async fn index<M: Resource>(
         }
         query = sort.apply(query, field.descending);
     }
-    let order = sorts
-        .iter()
-        .map(|field| format!("{}{}", if field.descending { "-" } else { "" }, field.name))
-        .collect::<Vec<_>>()
-        .join(",");
+    let order = order.join(",");
 
     let url = context
         .base_url
@@ -785,7 +789,7 @@ fn page_links(url: &str, request: &Request, number: u64, size: u64, last: u64) -
 /// `prev` and `next` links when the server writes links.
 ///
 /// `sorts` names the index by its mounted host and path and its requested sorts, such as
-/// `localhost/tenant/api/v1/posts:viewCount`; with the
+/// `localhost/tenant/api/v1/posts:viewCount=view_count`; with the
 /// key this function appends, it is the ordering every cursor of the page is sealed for.
 async fn cursor_page<M: Resource>(
     mut query: Builder<M>,
@@ -802,7 +806,10 @@ async fn cursor_page<M: Resource>(
         Total::Never => false,
     };
     let total = if counted {
-        Some(query.count().await?)
+        // `cursor_paginate` drops the query's limit and offset (a scope's included), so the total
+        // must too. Only the framework's page paginator counts without them; page 2 of
+        // `u64::MAX` rows starts past any row a table can hold, so it fetches none: one COUNT.
+        Some(query.clone().paginate(u64::MAX).page(2).await?.total())
     } else {
         None
     };
@@ -838,9 +845,10 @@ async fn cursor_page<M: Resource>(
     let paginator = query.cursor_paginate(page.limit).cursor(text).await?;
 
     if let Some(cursor) = &page.cursor {
-        // An authentic cursor the framework still ignores (the schema changed what a sort
-        // orders by): an "after" cursor it accepts never gives the first page, and a "before"
-        // one always leaves a page after it.
+        // An authentic cursor the framework still ignores (the schema changed what a
+        // `Sort::custom` orders by, which the order string can't name): an "after" cursor it
+        // accepts never gives the first page, and a "before" one always leaves a page after it,
+        // though a "before" cursor it ignores can too.
         let ignored = if cursor.before {
             !paginator.has_more_pages()
         } else {

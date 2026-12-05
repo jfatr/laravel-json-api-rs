@@ -94,6 +94,14 @@ pub trait Resource: Model + Serialize {
     /// validation, so it reads the document as sent, and the response's includes and linkage load
     /// after, so it reads the flattened attributes and relationship ids that validation reads.
     ///
+    /// With [`CursorPagination`](crate::CursorPagination), the orders a scope adds lead the
+    /// ordering the cursors page through, ahead of the index's sorts, and this library can't see
+    /// them (laravel-rust doesn't publish a query's orders). They must then be the same for every
+    /// request to the index, since a cursor carries no record of them, and must order neither by
+    /// the resource key (unless the pagination uses `.without_key_sort()`) nor by a column a sort
+    /// of the schema orders by, since the framework refuses a column ordered twice. A scope that
+    /// needs no order can leave ordering to the sorts.
+    ///
     /// # Errors
     ///
     /// An error becomes the response, with its status.

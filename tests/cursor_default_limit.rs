@@ -92,5 +92,7 @@ async fn a_request_without_a_limit_pages_with_a_default_above_the_maximum() {
     let app = app();
     let response = app.get("/api/v1/articles").await;
     assert_eq!(response.status().as_u16(), 200, "{}", response.text());
+    let document: Value = response.json();
+    assert_eq!(document["meta"]["page"]["perPage"], 250, "{document}");
     assert_bad_parameter(&app, "/api/v1/articles?page[limit]=251", "page[limit]").await;
 }
