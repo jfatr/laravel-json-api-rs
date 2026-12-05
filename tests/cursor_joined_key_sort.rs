@@ -1,8 +1,6 @@
 //! A sort by a joined table's key still breaks ties by the resource key, so every resource
 //! of one author is paged.
 
-#![allow(missing_docs)]
-
 mod common;
 use laravel::Application;
 use laravel::db::{Builder, col};
@@ -12,13 +10,20 @@ use laravel::testing::prelude::*;
 use laravel_json_api::{CursorPagination, Resource, Schema, Server, Sort};
 use serde_json::Value;
 
+/// An article: a row of the `posts` table.
 #[model(table = "posts")]
 pub struct Article {
+    /// The key.
     pub id: i64,
+    /// The author's user id.
     pub user_id: i64,
+    /// The title.
     pub title: String,
+    /// The body, if any.
     pub body: Option<String>,
+    /// How many times it was viewed.
     pub view_count: i64,
+    /// Whether it's published.
     pub published: bool,
 }
 

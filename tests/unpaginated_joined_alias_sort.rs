@@ -1,8 +1,6 @@
 //! A joined sort that only the cursor would read under a column of the model still sorts a
 //! request that asks for no page.
 
-#![allow(missing_docs)]
-
 mod common;
 use laravel::Application;
 use laravel::db::{Builder, col};
@@ -15,12 +13,18 @@ use serde_json::Value;
 /// A review keyed by its reviewer; `view_count` holds the moderator's user id.
 #[model(table = "posts")]
 pub struct Review {
+    /// The row's id.
     pub id: i64,
+    /// The reviewer's user id, the resource key.
     #[key]
     pub user_id: i64,
+    /// The title.
     pub title: String,
+    /// The body, if any.
     pub body: Option<String>,
+    /// The moderator's user id.
     pub view_count: i64,
+    /// Whether it's published.
     pub published: bool,
 }
 

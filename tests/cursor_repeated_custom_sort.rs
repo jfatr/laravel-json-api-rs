@@ -1,7 +1,5 @@
 //! A custom sort repeated in `sort` is a `400` on `sort`, not a server error.
 
-#![allow(missing_docs)]
-
 mod common;
 use laravel::Application;
 use laravel::db::col;
@@ -10,13 +8,20 @@ use laravel::testing::prelude::*;
 use laravel_json_api::{CursorPagination, Resource, Schema, Server, Sort};
 use serde_json::Value;
 
+/// An article: a row of the `posts` table.
 #[model(table = "posts")]
 pub struct Article {
+    /// The key.
     pub id: i64,
+    /// The author's user id.
     pub user_id: i64,
+    /// The title.
     pub title: String,
+    /// The body, if any.
     pub body: Option<String>,
+    /// How many times it was viewed.
     pub view_count: i64,
+    /// Whether it's published.
     pub published: bool,
 }
 

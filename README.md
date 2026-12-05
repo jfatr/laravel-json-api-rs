@@ -269,7 +269,8 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   it), so each sorted column must never be `NULL`. A repeated sort (`sort=id,-id`) or two sorts on
   one column (`posts.id` and `id`) is a `400` on `sort`; a sort on the qualified key counts as the
   key, and one on another table's `id` doesn't. A `Sort::column` on another table's column that the framework reads under
-  the name of a column of the model (`user.id` is read as `user_id`) is a `400` on `sort` too. A `Sort::custom` must order by columns, not expressions, and not by the key
+  the name of a column of the model (`user.id` is read as `user_id`) is a `400` on `sort` too. These `sort` checks apply only when the request pages by cursor:
+  an `.only_when_requested()` index sorts an unpaginated request by them. A `Sort::custom` must order by columns, not expressions, and not by the key
   unless the pagination uses `.without_key_sort()`: the library can't see what it orders by.
   Cursors are opaque, as upstream: `page[after]` takes the cursor of the `next` link and
   `page[before]` that of the `prev` link. Each wraps the framework's cursor with the index (the host

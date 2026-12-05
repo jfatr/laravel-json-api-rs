@@ -2,8 +2,6 @@
 //! model (here its key) can't page by cursor: the alias shadows the model's column, so the sort
 //! is a `400` on `sort` instead of pages that skip resources.
 
-#![allow(missing_docs)]
-
 mod common;
 use laravel::Application;
 use laravel::db::{Builder, col};
@@ -16,12 +14,18 @@ use serde_json::Value;
 /// A review keyed by its reviewer; `view_count` holds the moderator's user id.
 #[model(table = "posts")]
 pub struct Review {
+    /// The row's id.
     pub id: i64,
+    /// The reviewer's user id, the resource key.
     #[key]
     pub user_id: i64,
+    /// The title.
     pub title: String,
+    /// The body, if any.
     pub body: Option<String>,
+    /// The moderator's user id.
     pub view_count: i64,
+    /// Whether it's published.
     pub published: bool,
 }
 
