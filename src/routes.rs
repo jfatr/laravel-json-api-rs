@@ -528,7 +528,10 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// The route negotiates the content type, reads the body and checks the query parameter
     /// names as the built-in routes do, and every error is a JSON:API error document. The
     /// handler authorizes the request itself and answers with a [`JsonApiResponse`], such as
-    /// [`JsonApiResponse::collection`].
+    /// [`JsonApiResponse::collection`]. A handler that writes and answers with
+    /// [`JsonApiResponse::resource`] or [`JsonApiResponse::collection`] calls
+    /// [`ActionRequest::validate_query`] for that type first: those encoders check `include` and
+    /// `fields` only when they encode, after the write. [`JsonApiResponse::meta`] reads neither.
     ///
     /// ```ignore
     /// server.resource::<Post>().action(Method::GET, "published", |request: ActionRequest| async move {
@@ -561,12 +564,14 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// Register a custom action on one resource: `method /type/{id}/-actions/{uri}`, like
     /// `$actions->withId()->post('publish')` in laravel-json-api. The handler receives the
     /// model, found through [`Resource::scope`] as the show route finds it: an id that names no
-    /// resource the request may see is a `404` before the handler runs.
+    /// resource the request may see is a `404` before the handler runs, once the query parameter
+    /// names are checked. A handler that writes validates the query first, as
+    /// [`action`](Self::action) explains.
     ///
     /// ```ignore
     /// server.resource::<Post>().action_with_id(Method::POST, "publish", |request: ActionRequest, mut post: Post| async move {
-    ///     post.published = true;
-    ///     post.save().await?;
+    ///     request.validate_query::<Post>()?;
+    ///     update!(post { published: true }).await?;
     ///     JsonApiResponse::resource(&request, post).await
     /// });
     /// ```
@@ -587,8 +592,9 @@ impl<M: Resource> ResourceRoutes<'_, M> {
                 move |server, Params(id): Params<String>, request: Request| {
                     let handler = Arc::clone(&handler);
                     async move {
-                        let model = find::<M>(&id, &request).await?;
+                        // The query string is checked before the lookup, as `show` does.
                         let request = action_request(&server, request, segments)?;
+                        let model = find::<M>(&id, request.request()).await?;
                         handler(request, model).await
                     }
                 },

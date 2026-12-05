@@ -63,6 +63,22 @@ impl ActionRequest {
         self.base_url.as_deref()
     }
 
+    /// Check the request's `include` paths and sparse fieldsets against `R`, the type of the
+    /// primary data the handler will answer with, as the encoders check them when they encode.
+    /// A handler that writes and answers with [`JsonApiResponse::resource`] or
+    /// [`JsonApiResponse::collection`] for `R` calls it before writing: those encoders check the
+    /// parameters only when they encode, after the write, and a bad `include` must not answer
+    /// `400` once the change is saved. [`JsonApiResponse::meta`] reads neither parameter, so a
+    /// meta-only answer has nothing to check.
+    ///
+    /// # Errors
+    ///
+    /// A `400` whose `source.parameter` names `include` or `fields[type]` when they aren't valid
+    /// for `R`.
+    pub fn validate_query<R: Resource>(&self) -> Result<(), JsonApiError> {
+        self.context::<R>().map(drop)
+    }
+
     fn context<M: Resource>(
         &self,
     ) -> Result<(Context<'_>, crate::query::IncludeTree), JsonApiError> {
@@ -77,8 +93,10 @@ impl JsonApiResponse {
     ///
     /// # Errors
     ///
-    /// A `400` when `include` or `fields` isn't valid for `M`, and the database error of
-    /// loading the included resources.
+    /// A `400` when `include` or `fields` isn't valid for `M`, the database error of loading
+    /// the included resources, and a `500` when a model can't be encoded with its schema, such
+    /// as a serialized key that belongs to no column (a field-level `#[serde(rename)]`) or a
+    /// serialization error.
     pub async fn resource<M: Resource>(
         request: &ActionRequest,
         model: M,
@@ -95,8 +113,10 @@ impl JsonApiResponse {
     ///
     /// # Errors
     ///
-    /// A `400` when `include` or `fields` isn't valid for `M`, and the database error of
-    /// loading the included resources.
+    /// A `400` when `include` or `fields` isn't valid for `M`, the database error of loading
+    /// the included resources, and a `500` when a model can't be encoded with its schema, such
+    /// as a serialized key that belongs to no column (a field-level `#[serde(rename)]`) or a
+    /// serialization error.
     pub async fn collection<M: Resource>(
         request: &ActionRequest,
         models: Vec<M>,

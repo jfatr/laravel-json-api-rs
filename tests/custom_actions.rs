@@ -82,6 +82,7 @@ async fn publish(
     if request.request().header("x-role") != Some("editor") {
         return Err(JsonApiError::forbidden());
     }
+    request.validate_query::<Article>()?;
     update!(article { published: true }).await?;
     JsonApiResponse::resource(&request, article).await
 }
@@ -263,4 +264,27 @@ async fn action_links_follow_the_server_options() {
         .assert_ok()
         .assert_json_missing_path("data.0.links")
         .assert_json_missing_path("data.0.relationships.author.links");
+}
+
+#[tokio::test]
+async fn a_bad_include_answers_400_before_the_action_writes() {
+    let app = app();
+    app.post("/api/v1/articles/2/-actions/publish?include=comments")
+        .header("x-role", "editor")
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.parameter", "include");
+    app.get("/api/v1/articles/2")
+        .await
+        .assert_json_path("data.attributes.published", false);
+}
+
+#[tokio::test]
+async fn an_action_with_an_id_checks_the_query_before_finding_the_model() {
+    app()
+        .post("/api/v1/articles/99/-actions/publish?limit=1")
+        .header("x-role", "editor")
+        .await
+        .assert_status(400)
+        .assert_json_path("errors.0.source.parameter", "limit");
 }

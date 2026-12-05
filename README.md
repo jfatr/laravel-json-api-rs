@@ -125,6 +125,12 @@ pub struct UpdatePost {
 
 /// A custom action on one resource: the model comes found through `Resource::scope` (or a `404`).
 async fn publish(request: ActionRequest, mut post: Post) -> Result<JsonApiResponse, JsonApiError> {
+    // The handler authorizes the action itself, here as `PATCH /posts/{id}` would be.
+    if !Post::authorize(Action::Update(&post), request.request()).await? {
+        return Err(JsonApiError::forbidden());
+    }
+    // Check `include` and `fields` before writing: the encoder checks them only after.
+    request.validate_query::<Post>()?;
     update!(post { published: true }).await?;
     // Encoded as `show` encodes it: links, `include`, `fields` and per-resource meta.
     Ok(JsonApiResponse::resource(&request, post).await?.with_meta(Map::from_iter([("published".to_owned(), json!(true))])))
@@ -352,9 +358,12 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   negotiate the content type, read the body and check query parameter names as the built-in
   routes do, and their errors are JSON:API documents. The handler gets an `ActionRequest`
   (the framework's request, the query parameters and the server URL) and authorizes it itself,
-  as an upstream controller action does. `JsonApiResponse::resource`, `::collection` and
-  `::meta` (upstream's `DataResponse` and `MetaResponse`) encode the answer with the request's
-  `include` and `fields`; `.with_meta(..)` and `.with_links(..)` add top-level members.
+  as an upstream controller action does. `JsonApiResponse::resource` and `::collection`
+  (upstream's `DataResponse`) encode the answer with the request's `include` and `fields`;
+  `::meta` (`MetaResponse`) carries top-level meta only; `.with_meta(..)` and `.with_links(..)`
+  add top-level members. A handler that writes and answers with `resource` or `collection` calls
+  `ActionRequest::validate_query::<R>()` for that type first, so a bad `include` is a `400`
+  before anything is saved, as the built-in writes do; a meta-only answer has nothing to check.
 - **Links** are on by default; `Server::links(false)` turns every `links` member off (the
   `Location` header of a `201` is still sent), like `jsonapi.links` in the PHP fork.
 
@@ -376,7 +385,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Linkage of an unloaded `belongs_to` from its foreign key | ✓ | ✓ with a declared `foreign_key` that holds the related key (otherwise, and with `owner_key`, linkage only when loaded); `null` when the related type's `Resource::scope` hides it |
 | `withCount` / countable relationships | ✓ | — |
 | Meta per resource (`JsonApiResource::meta`) | ✓ | ✓ (`Schema::meta`); per-resource `links` — |
-| Custom actions (`$actions->post('search')`, `->withId()->post('publish')`) | ✓ | ✓ (`action`, `action_with_id`, under `-actions`) |
+| Custom actions (`$actions->post('search')`, `->withId()->post('publish')`) | ✓ | ✓ (`action`, `action_with_id`, under `-actions`; a handler that writes and answers with `resource`/`collection` calls `ActionRequest::validate_query::<R>()` first) |
 | `DataResponse`, `MetaResponse`, `withMeta`, `withLinks` | ✓ | ✓ (`JsonApiResponse::resource`, `::collection`, `::meta`, `.with_meta`, `.with_links`) |
 | Polymorphic (`morph_to`) relationships | ✓ | — |
 | Content negotiation (`415` with media type parameters, `406` on `Accept`) | ✓ | ✓ |
