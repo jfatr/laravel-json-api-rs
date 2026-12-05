@@ -229,23 +229,33 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   rows and then inserts the missing ones, so two requests that link the same resource at the
   same time can both insert it: give the join table a unique key on its two columns
   (`table.unique(["post_id", "tag_id"])`) to keep links distinct (the losing request then fails
-  with the database's error, which the crate doesn't turn into a success); `to_one!(.., foreign_key = Post::user_id)` sets the parent's
-  column through the model's update (hooks, events, `updated_at`), to `NULL` for `null` when it
-  is an `Option` (add `owner_key = User::code` for a `#[belongs_to(owner_key = ..)]` relation);
+  with the database's error, which the crate doesn't turn into a success).
+  `to_one!(.., foreign_key = Post::user_id)` sets the parent's column through the model's update
+  (hooks, events, `updated_at`), to `NULL` for `null` when it is an `Option` (add
+  `owner_key = User::code` for a `#[belongs_to(owner_key = ..)]` relation).
   `to_many!(.., foreign_key = Comment::post_id)` sets the related rows' column to the parent's
   key (add `local_key = Post::code` for a `#[has_many(local_key = ..)]` relation, which answers
-  `403` while the parent's column is `NULL`), and to `NULL` for the rows it removes, as mass updates without hooks or events, on the
-  rows of the relation. A relationship declared without one answers `403`, and so do
-  `POST`/`DELETE` on a to-one relationship, removals that a non-`Option` column can't express,
-  a `PATCH` of a to-many relationship that holds resources the related scope hides (it can't be
-  completely replaced), and a `DELETE` of a linked resource that scope hides. The document is
-  checked like a write's relationship member (`422` for another type, `404` for a resource that
-  doesn't exist or the related scope hides; `DELETE` ignores the ones that no longer exist or
-  aren't linked), on the connection the relation queries. The
-  resource is found through `Resource::scope`, each method is authorized with its own `Action`,
-  and the write runs in a database transaction on the connection the resource was read from and
-  the one its relation uses. `PATCH` answers `204` when the relationship holds exactly
-  the requested resources, and `200` with the linkage otherwise. A resource without
+  `403` while the parent's column is `NULL`), and to `NULL` for the rows it removes, as mass
+  updates without hooks or events, on the rows of the relation. A relationship declared without
+  one answers `403`, and so do `POST`/`DELETE` on a to-one relationship, removals that a
+  non-`Option` column can't express, and a `PATCH` of a to-many relationship that holds
+  resources the related scope hides (it can't be completely replaced).
+  The document is checked like a write's relationship member (`422` for another type, `404` for
+  a resource that doesn't exist or, to attach or replace, that the related scope hides), on the
+  connection the relation queries. `DELETE` unlinks every requested resource that is linked,
+  whether the related scope shows it or not, as the PHP package's detach does (its repository
+  applies no `indexQuery`), and ignores the ones that no longer exist or aren't linked
+  (JSON:API: they are already missing): it answers `204` either way, so it reveals nothing
+  about hidden resources. The related scope decides only what a request sees; it never picks the
+  rows or the connection a write changes. The resource is found through `Resource::scope`, each
+  method is authorized with its own `Action`, and the write runs in a database transaction on
+  the connection the resource was read from and the one its relation uses. In that transaction
+  the write checks what it wrote: a `POST` or `PATCH` whose resource the relation still doesn't
+  hold (a relation `filter` the row doesn't meet) or a `DELETE` whose resource it still holds answers
+  `403` and rolls back, and `PATCH` reads the row back and answers `204` when the relationship
+  holds exactly the requested resources, and `200` with the linkage the relationship route shows
+  otherwise. Like `update` and `destroy`, and the PHP package, the write locks no rows: an
+  application that changes keys concurrently locks them itself. A resource without
   `update_relationships` answers `405` on these routes.
 - **Single-resource routes** (show, related, relationship, store, update, destroy) reject `sort`
   and `page` with a `400`; only the index sorts and paginates.

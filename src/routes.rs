@@ -8,8 +8,7 @@ use crate::query::IncludeTree;
 use crate::query::QueryParameters;
 use crate::relationship::{BoxFuture, Mode, Relationship};
 use crate::schema::{
-    Action, Context, Naming, Resource, Schema, base_query, connection_of, key_of, parse_key,
-    query_on, schema,
+    Action, Context, Naming, Resource, Schema, base_query, key_of, parse_key, schema,
 };
 use laravel::axum::extract::Request as HttpRequest;
 use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
@@ -383,20 +382,28 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// `#[belongs_to_many]` one ([`belongs_to_many!`](crate::belongs_to_many)). Any other
     /// answers `403`, and so do `POST` and `DELETE` on a to-one relationship, and a `PATCH` of a
     /// to-many relationship that holds resources the related type's [`Resource::scope`] hides
-    /// (it can't be completely replaced), and a `DELETE` of a resource that scope hides while it
-    /// is linked. The related resources must exist and be visible through that scope (`404`),
-    /// except for `DELETE`, which ignores the ones that no longer exist or aren't linked.
+    /// (it can't be completely replaced). To attach or replace, the related resources must exist
+    /// and be visible through that scope (`404`). `DELETE` unlinks every requested resource that
+    /// is linked, visible or not, as the PHP package's detach does, and ignores the ones that no
+    /// longer exist or aren't linked (JSON:API 1.0: they are already missing), so its answer
+    /// tells nothing about resources the scope hides.
     ///
-    /// `PATCH` answers `204` when the relationship ends up holding exactly the requested
-    /// resources, and `200` with the new linkage otherwise; `POST` and `DELETE` answer `204`.
-    /// A `#[belongs_to]` write goes through the model's update (hooks, events, `updated_at`),
-    /// a `#[has_many]` write is a mass update of the related rows (no hooks or events), and a
-    /// `#[belongs_to_many]` write goes through the relation's `attach` and `detach`.
+    /// The write checks what it wrote, in the transaction: a `POST` or `PATCH` whose resource the
+    /// relation still doesn't hold (a relation `filter` the row doesn't meet) or a `DELETE` whose
+    /// resource it still holds answers `403` and rolls back. `PATCH` reads the row back in the transaction
+    /// and answers `204` when the relationship holds exactly the requested resources, and `200`
+    /// with its linkage, as the relationship route renders it, otherwise; `POST` and `DELETE`
+    /// answer `204`. A `#[belongs_to]` write goes through the model's update (hooks, events,
+    /// `updated_at`), a `#[has_many]` write is a mass update of the related rows (no hooks or
+    /// events), and a `#[belongs_to_many]` write goes through the relation's `attach` and
+    /// `detach`.
     ///
     /// Each write runs in a database transaction on the connection the resource was read from
     /// (the one its model declares, or one its [`Resource::scope`] picks) and on the one its
-    /// relation queries the related model on. A connection the related type's
-    /// [`Resource::scope`] picks at runtime is not covered.
+    /// relation queries the related model on; the related type's [`Resource::scope`] only decides
+    /// what the request sees, and never picks the connection a write runs on. The resource is
+    /// found and authorized before the transaction and no row is locked, as for `update` and
+    /// `destroy`: an application that changes keys concurrently locks them itself.
     #[allow(clippy::return_self_not_must_use)]
     pub fn update_relationships(self) -> Self {
         let uri = format!("/{}/{{id}}/relationships/{{relationship}}", M::TYPE);
@@ -852,8 +859,8 @@ async fn check_linkage<M: Resource>(
     }
     if !must_exist {
         // Removing a resource that is already gone succeeds (JSON:API 1.0 §Deleting from to-many).
-        // One the related scope hides goes on to the writer, which removes it only if it isn't
-        // linked and refuses otherwise.
+        // One the related scope hides goes on to the writer, which unlinks it whether the scope
+        // shows it or not, as the PHP package's detach does.
         let absent = relationship
             .inner
             .missing(ids.clone(), None, parent)
@@ -1063,7 +1070,7 @@ async fn relationship_document<M: Resource>(
     relationship: &Relationship<M>,
     mut model: M,
     request: &Request,
-) -> Result<Map<String, Value>, JsonApiError> {
+) -> laravel::Result<Map<String, Value>> {
     relationship
         .inner
         .load(std::slice::from_mut(&mut model))
@@ -1136,17 +1143,31 @@ async fn write_relationship<M: Resource>(
     .await?;
     let requested: HashSet<String> = ids.iter().cloned().collect();
     let connections = relationship.inner.connections(&model);
-    let write = async || {
-        relationship
+    // The writer decides what the request may change and checks what it wrote; a refusal, before
+    // or after writing, leaves the transaction as an error, so nothing it wrote is kept. A
+    // `PATCH` answers what the row stored in this transaction holds: it is read back inside the
+    // transaction, which reads the writer, and rendered as the relationship route renders it.
+    let write = async || -> laravel::Result<Option<Map<String, Value>>> {
+        if let Err(detail) = relationship
             .inner
             .write(&mut model, request, mode, ids)
+            .await?
+        {
+            return Err(Refused(detail).into());
+        }
+        if mode != Mode::Replace {
+            return Ok(None);
+        }
+        let stored = crate::relationship::stored(&model).await?;
+        relationship_document(server, relationship, stored, request)
             .await
+            .map(Some)
     };
     let written = match connections.as_slice() {
         [first] => {
             connection(first.as_deref())?
                 .transaction(async |_| write().await)
-                .await?
+                .await
         }
         [first, second] => {
             let (first, second) = (
@@ -1155,28 +1176,19 @@ async fn write_relationship<M: Resource>(
             );
             first
                 .transaction(async |_| second.transaction(async |_| write().await).await)
-                .await?
+                .await
         }
         _ => {
             unreachable!("a relationship joins two models, so it writes on one or two connections")
         }
     };
-    written.map_err(forbidden)?;
-    if mode != Mode::Replace {
+    let written = written.map_err(|error| match error.downcast_ref::<Refused>() {
+        Some(Refused(detail)) => forbidden(detail.clone()),
+        None => JsonApiError::from(error),
+    })?;
+    let Some(document) = written else {
         return Ok(JsonApiResponse::no_content());
-    }
-    // The answer must show what was just written: the framework sends this request's later
-    // reads on these connections to the writer, not to a read replica that may lag.
-    for name in &connections {
-        connection(name.as_deref())?.use_write_connection_when_reading(true);
-    }
-    // Read the row back on the connection it was written to, so the answer shows what was stored.
-    let model = query_on::<M>(connection_of(&model))
-        .filter(M::META.key.eq(key_of(&model).clone()))
-        .first()
-        .await?
-        .ok_or_else(JsonApiError::not_found)?;
-    let document = relationship_document(server, relationship, model, request).await?;
+    };
     // JSON:API 1.0 §Responses: 204 when the relationship holds exactly what was requested.
     if linkage_ids(document.get("data")) == requested {
         return Ok(JsonApiResponse::no_content());
@@ -1221,6 +1233,18 @@ fn request_document(request: &Request) -> Result<Map<String, Value>, JsonApiErro
     }
     Ok(document)
 }
+
+/// A writer's refusal carried out of the write's transaction, which rolls it back.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 fn forbidden(detail: String) -> JsonApiError {
     JsonApiError::from_errors(

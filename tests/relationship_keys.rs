@@ -1,5 +1,6 @@
-//! Relationship writes through a relation that refers to a column other than the key:
-//! `#[has_many(local_key = ..)]` and `#[belongs_to(owner_key = ..)]`.
+//! Relationship writes through a relation that refers to a column other than the key
+//! (`#[has_many(local_key = ..)]` and `#[belongs_to(owner_key = ..)]`), or that a `filter`
+//! narrows.
 
 #![allow(missing_docs)]
 
@@ -19,6 +20,8 @@ pub struct Member {
     pub name: String,
     #[has_many(local_key = "code", foreign_key = "member_code")]
     pub badges: HasMany<Badge>,
+    #[has_many(local_key = "code", foreign_key = "member_code", filter = Badge::name.ne("bronze"))]
+    pub shiny: HasMany<Badge>,
 }
 
 #[model]
@@ -34,12 +37,19 @@ impl Resource for Member {
     const TYPE: &'static str = "members";
 
     fn schema() -> Schema<Self> {
-        Schema::new().relationship(to_many!(
-            "badges",
-            Member::badges,
-            foreign_key = Badge::member_code,
-            local_key = Member::code
-        ))
+        Schema::new()
+            .relationship(to_many!(
+                "badges",
+                Member::badges,
+                foreign_key = Badge::member_code,
+                local_key = Member::code
+            ))
+            .relationship(to_many!(
+                "shiny",
+                Member::shiny,
+                foreign_key = Badge::member_code,
+                local_key = Member::code
+            ))
     }
 }
 
@@ -171,4 +181,79 @@ async fn belongs_to_writes_use_the_owner_key() {
                 "related": "http://localhost/api/badges/2/member"
             } }),
         );
+}
+
+#[tokio::test]
+async fn writes_are_checked_against_what_the_relation_holds() {
+    let app = app();
+    // The relation leaves bronze badges out, so attaching badge 3 can't put it in: refused, and
+    // the foreign key it wrote is rolled back.
+    app.post("/api/members/1/relationships/shiny")
+        .json(badges(&["2", "3"]))
+        .header("content-type", MEDIA_TYPE)
+        .await
+        .assert_status(403)
+        .assert_json_path("errors.0.status", "403");
+    app.assert_database_has("badges", json!({ "id": 2, "member_code": null }))
+        .await;
+    app.assert_database_has("badges", json!({ "id": 3, "member_code": 1 }))
+        .await;
+
+    // A replace is held to the same rule: refused, and nothing it wrote is kept.
+    app.patch("/api/members/1/relationships/shiny")
+        .json(badges(&["2", "3"]))
+        .header("content-type", MEDIA_TYPE)
+        .await
+        .assert_status(403);
+    app.assert_database_has("badges", json!({ "id": 1, "member_code": 2 }))
+        .await;
+    app.assert_database_has("badges", json!({ "id": 2, "member_code": null }))
+        .await;
+}
+
+#[tokio::test]
+async fn a_replace_keeps_rows_the_relation_cannot_hold_with_their_owner() {
+    let app = app();
+    // Badge 3 is bronze, which `shiny` leaves out, and belongs to member 2 (code 1). Replacing
+    // member 1's shiny badges with it can't put it in the relationship, so it must stay member
+    // 2's.
+    app.patch("/api/members/1/relationships/shiny")
+        .json(badges(&["2", "3"]))
+        .header("content-type", MEDIA_TYPE)
+        .await
+        .assert_status(403);
+    app.assert_database_has("badges", json!({ "id": 3, "member_code": 1 }))
+        .await;
+}
+
+#[tokio::test]
+async fn a_replace_is_checked_against_the_stored_local_key() {
+    // Giving badge 2 to member 1 (code 2) renumbers member 1 to code 4, and its badges with it.
+    let app = common::application_with(
+        migrations(),
+        || async {
+            seed().await?;
+            db::default_connection()?
+                .query(
+                    "CREATE TRIGGER renumber AFTER UPDATE OF member_code ON badges WHEN NEW.id = 2 AND NEW.member_code = 2 BEGIN UPDATE members SET code = 4 WHERE code = 2; UPDATE badges SET member_code = 4 WHERE member_code = 2; END",
+                )
+                .statement()
+                .await?;
+            Ok(())
+        },
+        |route: &mut laravel::routing::Router| {
+            Server::new("/api").routes(route, |server| {
+                server.resource::<Member>().update_relationships();
+            });
+        },
+        |_: &mut laravel::config::Config, _: &laravel::config::Env| {},
+    );
+    // The stored relationship holds exactly badge 2, under the new code.
+    app.patch("/api/members/1/relationships/badges")
+        .json(badges(&["2"]))
+        .header("content-type", MEDIA_TYPE)
+        .await
+        .assert_status(204);
+    app.assert_database_has("badges", json!({ "id": 2, "member_code": 4 }))
+        .await;
 }

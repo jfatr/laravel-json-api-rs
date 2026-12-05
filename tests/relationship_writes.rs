@@ -262,22 +262,6 @@ async fn writes_respect_links_the_related_scope_hides() {
         .assert_status(403);
     app.assert_database_count("article_tag", 2).await;
 
-    // Removing it while it is linked is refused (JSON:API 1.0: remove it or 403); removing it
-    // from a resource it isn't linked to succeeds, since it is already missing there.
-    app.delete("/api/articles/1/relationships/tags")
-        .json(tags(&["1"]))
-        .header("content-type", MEDIA_TYPE)
-        .header("x-role", "admin")
-        .header("x-hide-tag", "1")
-        .await
-        .assert_status(403);
-    app.delete("/api/articles/2/relationships/tags")
-        .json(tags(&["1"]))
-        .header("content-type", MEDIA_TYPE)
-        .header("x-role", "admin")
-        .header("x-hide-tag", "1")
-        .await
-        .assert_status(204);
     // Linking it is a 404: it doesn't exist for the request.
     app.post("/api/articles/2/relationships/tags")
         .json(tags(&["1"]))
@@ -289,6 +273,27 @@ async fn writes_respect_links_the_related_scope_hides() {
     app.assert_database_has("article_tag", json!({ "article_id": 1, "tag_id": 1 }))
         .await;
     app.assert_database_count("article_tag", 2).await;
+
+    // Removing it answers 204 whether it is linked or not, so the answer reveals nothing: a
+    // linked one is unlinked (JSON:API 1.0: remove it; the PHP package's detach ignores the
+    // scope too), one that isn't is already missing.
+    app.delete("/api/articles/1/relationships/tags")
+        .json(tags(&["1"]))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-role", "admin")
+        .header("x-hide-tag", "1")
+        .await
+        .assert_status(204);
+    app.assert_database_missing("article_tag", json!({ "article_id": 1, "tag_id": 1 }))
+        .await;
+    app.delete("/api/articles/2/relationships/tags")
+        .json(tags(&["1"]))
+        .header("content-type", MEDIA_TYPE)
+        .header("x-role", "admin")
+        .header("x-hide-tag", "1")
+        .await
+        .assert_status(204);
+    app.assert_database_count("article_tag", 1).await;
 
     // The same for a has_many relationship: articles 1 is Ann's, but hidden by x-author 2.
     app.patch("/api/authors/1/relationships/articles")

@@ -350,7 +350,8 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     fn writable(&self) -> bool;
 
     /// Write the relationship of `parent` to the related resources named by `ids`, which exist
-    /// and the request can see. `Ok(Err(detail))` refuses the write before it changes anything.
+    /// (and, to attach or replace, the request can see). `Ok(Err(detail))` refuses the write,
+    /// before or after it changes rows: the caller runs it in a transaction and rolls it back.
     fn write<'a>(
         &'a self,
         parent: &'a mut M,
@@ -581,8 +582,8 @@ where
 /// Writes one relationship: the join rows of a `#[belongs_to_many]` relation, or a foreign key
 /// column of the parent or of the related rows.
 trait Writer<M: Model, R: Model>: Send + Sync {
-    /// Write `keys`, distinct keys of existing related rows the request can see.
-    /// `Ok(Err(detail))` refuses before any write.
+    /// Write `keys`, distinct keys of existing related rows (that the request can see, to attach
+    /// or replace). `Ok(Err(detail))` refuses, before or after writing; the caller rolls back.
     fn write<'a>(
         &'a self,
         parent: &'a mut M,
@@ -751,13 +752,12 @@ where
                         .to_owned(),
                 ));
             }
-            if let Some(refusal) =
-                refuse_hidden(mode, &keys, request, (self.relation)(parent)).await?
-            {
+            if let Some(refusal) = refuse_hidden(mode, request, (self.relation)(parent)).await? {
                 return Ok(Err(refusal.to_owned()));
             }
-            // The relation's own rows (foreign key, filter, connection) that the request sees.
-            let owned = R::scope(request, (self.relation)(parent))?;
+            // Every write goes through the relation's own rows (foreign key, filter, connection)
+            // or the checked keys on the relation's connection, never through the related scope.
+            let owned = (self.relation)(parent);
             if mode != Mode::Attach {
                 let removed = match (mode, keys.is_empty()) {
                     (Mode::Replace, true) => owned,
@@ -771,13 +771,12 @@ where
             }
             if mode != Mode::Detach && !keys.is_empty() {
                 let owner: T = serde_json::from_value(local).map_err(laravel::Error::from)?;
-                let query = query_on::<R>(related_connection::<M, R>(Some(&*parent)));
-                R::scope(request, query)?
-                    .filter(R::META.key.is_in(keys))
+                query_on::<R>(related_connection::<M, R>(Some(&*parent)))
+                    .filter(R::META.key.is_in(keys.clone()))
                     .update_values(Values::new().set(self.foreign_key.name(), owner))
                     .await?;
             }
-            Ok(Ok(()))
+            written(mode, &keys, (self.relation)(&stored(parent).await?)).await
         })
     }
 }
@@ -827,32 +826,65 @@ struct ManyToManyWriter<F> {
 const INCOMPLETE_REPLACE: &str =
     "The relationship holds resources this request can't see, so it can't be completely replaced.";
 
-/// Why a removal of a resource that is linked but that the request can't see is refused:
-/// JSON:API 1.0 allows only removing it or `403`.
-const HIDDEN_REMOVAL: &str =
-    "The relationship holds a requested resource this request can't see, so it can't be removed.";
-
-/// Why the write must be refused before it starts, if it must: a replace of a relationship that
-/// holds resources the related scope hides can't be complete, and a removal of a requested
-/// resource that is linked but hidden can't happen. A hidden resource that isn't linked is
-/// already missing from the relationship, which a removal accepts. `linked` is the relation's
-/// query of the linked rows.
+/// Why a replace must be refused before it starts, if it must: a relationship that holds
+/// resources the related scope hides can't be completely replaced (JSON:API 1.0 §Updating
+/// To-Many Relationships allows a `403` for a replace the server doesn't allow, such as one of
+/// resources the client hasn't seen). Attaching and removing don't depend on the scope: a removal
+/// unlinks every requested resource that is linked, as the PHP package's detach does. `linked`
+/// is the relation's query of the linked rows.
 async fn refuse_hidden<R: Resource>(
     mode: Mode,
-    keys: &[R::Key],
     request: &Request,
     linked: Builder<R>,
 ) -> laravel::Result<Option<&'static str>> {
-    let (refusal, linked) = match mode {
-        Mode::Replace => (INCOMPLETE_REPLACE, linked),
-        Mode::Detach if !keys.is_empty() => (
-            HIDDEN_REMOVAL,
-            linked.filter(R::META.key.is_in(keys.to_vec())),
-        ),
-        _ => return Ok(None),
-    };
+    if mode != Mode::Replace {
+        return Ok(None);
+    }
     let visible = R::scope(request, linked.clone())?;
-    Ok(hides_links(linked, visible).await?.then_some(refusal))
+    Ok(hides_links(linked, visible)
+        .await?
+        .then_some(INCOMPLETE_REPLACE))
+}
+
+/// `parent` as this transaction stores it, read back by key on the connection it was read from:
+/// a write can change its columns in the database (a trigger, a cascade), so what the write
+/// checks and what the route answers come from the stored row, not the copy in memory.
+pub(crate) async fn stored<M: Model>(parent: &M) -> laravel::Result<M> {
+    query_on::<M>(connection_of(parent))
+        .filter(M::META.key.eq(key_of(parent).clone()))
+        .first()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("the written resource disappeared"))
+}
+
+/// Check, after writing `keys`, that the relationship holds what the write asked for: `linked`,
+/// the relation's query of the linked rows, holds every attached or replacing key and none of
+/// the removed ones. A row that a write can't bring into the relation (one the relation's
+/// `filter` leaves out) refuses the write, which the route then rolls back.
+async fn written<R: Resource>(
+    mode: Mode,
+    keys: &[R::Key],
+    linked: Builder<R>,
+) -> laravel::Result<Result<(), String>> {
+    if keys.is_empty() {
+        return Ok(Ok(()));
+    }
+    let holds = mode != Mode::Detach;
+    let held = keys_in(linked.filter(R::META.key.is_in(keys.to_vec()))).await?;
+    let wrong = keys
+        .iter()
+        .find(|key| held.contains(&key.to_string()) != holds);
+    Ok(match wrong {
+        None => Ok(()),
+        Some(key) if holds => Err(format!(
+            "The relationship can't hold the {} resource {key}.",
+            R::TYPE
+        )),
+        Some(key) => Err(format!(
+            "The {} resource {key} can't be removed from the relationship.",
+            R::TYPE
+        )),
+    })
 }
 
 /// Whether the relation's query `all` returns rows that `visible`, the same query through the
@@ -887,19 +919,25 @@ where
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>> {
         let relation = (self.relation)(parent);
         Box::pin(async move {
-            if let Some(refusal) = refuse_hidden(mode, &keys, request, relation.linked()).await? {
+            if let Some(refusal) = refuse_hidden(mode, request, relation.linked()).await? {
                 return Ok(Err(refusal.to_owned()));
             }
             if mode == Mode::Detach {
                 if !keys.is_empty() {
-                    relation.detach_keys(keys).await?;
+                    relation.detach_keys(keys.clone()).await?;
                 }
-                return Ok(Ok(()));
+                return written(
+                    mode,
+                    &keys,
+                    (self.relation)(&stored(parent).await?).linked(),
+                )
+                .await;
             }
             if mode == Mode::Replace {
-                let visible = keys_in(R::scope(request, relation.linked())?).await?;
+                // Every linked resource is visible here, or the replace was refused above.
+                let linked = keys_in(relation.linked()).await?;
                 let wanted: HashSet<String> = keys.iter().map(ToString::to_string).collect();
-                let removed: Vec<R::Key> = visible
+                let removed: Vec<R::Key> = linked
                     .iter()
                     .filter(|key| !wanted.contains(*key))
                     .filter_map(|key| crate::schema::parse_key::<R>(key))
@@ -914,13 +952,19 @@ where
             // A resource already in the relationship is not added again (JSON:API 1.0).
             let linked = keys_in(relation.linked().filter(R::META.key.is_in(keys.clone()))).await?;
             let new: Vec<R::Key> = keys
-                .into_iter()
+                .iter()
                 .filter(|key| !linked.contains(&key.to_string()))
+                .cloned()
                 .collect();
             if !new.is_empty() {
                 relation.attach_keys(new).await?;
             }
-            Ok(Ok(()))
+            written(
+                mode,
+                &keys,
+                (self.relation)(&stored(parent).await?).linked(),
+            )
+            .await
         })
     }
 }
