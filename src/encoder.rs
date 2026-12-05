@@ -3,7 +3,7 @@
 use crate::document::Included;
 use crate::query::IncludeTree;
 use crate::relationship::{UnloadOne, identity};
-use crate::schema::{Context, Resource, schema};
+use crate::schema::{Context, Resource, key_of, schema};
 use laravel::http::Request;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -130,6 +130,10 @@ pub(crate) async fn compound<M: Resource>(
     request: &Request,
     context: &Context<'_>,
 ) -> laravel::Result<(Vec<Value>, Vec<Value>)> {
+    // A model passed twice, such as by a custom action that joins two queries, is one resource,
+    // where it first appears; a later copy loads and includes nothing.
+    let mut seen = HashSet::new();
+    models.retain(|model| seen.insert(key_of(model).to_string()));
     load(&mut models, tree, request, context).await?;
     let schema = schema::<M>();
     let mut primary = models

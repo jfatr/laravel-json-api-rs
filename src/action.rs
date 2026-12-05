@@ -110,7 +110,9 @@ impl JsonApiResponse {
 
     /// A `200 OK` whose primary data is `models`, encoded as [`resource`](Self::resource)
     /// encodes one, like `DataResponse::make($models)` in laravel-json-api. The models are
-    /// neither sorted nor paginated: the handler does that.
+    /// neither sorted nor paginated: the handler does that. A model passed more than once is
+    /// one resource in `data`, where it first appears, as JSON:API allows each resource once
+    /// in a document.
     ///
     /// # Errors
     ///

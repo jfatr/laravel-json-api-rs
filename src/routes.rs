@@ -52,8 +52,9 @@ impl Server {
     }
 
     /// Whether documents carry `links` members: the `self` link of each resource, the `self`
-    /// and `related` links of each relationship and the pagination links. On by default; the
-    /// `Location` header of a `201` is sent either way.
+    /// and `related` links of each relationship, the pagination links and the top-level links a
+    /// custom action adds with [`JsonApiResponse::with_links`]. On by default; the `Location`
+    /// header of a `201` is sent either way.
     #[must_use]
     pub const fn links(mut self, links: bool) -> Self {
         self.links = links;
@@ -89,6 +90,16 @@ impl Server {
 
     fn base_url(&self, request: &Request, segments: usize) -> Option<String> {
         self.links.then(|| Self::url(request, segments))
+    }
+
+    /// A custom action's response as the server's options allow it: without its top-level
+    /// `links` when links are off, as the built-in routes leave them out.
+    fn answer(&self, response: JsonApiResponse) -> JsonApiResponse {
+        if self.links {
+            response
+        } else {
+            response.without_links()
+        }
     }
 }
 
@@ -585,7 +596,9 @@ impl<M: Resource> ResourceRoutes<'_, M> {
                 let handler = Arc::clone(&handler);
                 async move {
                     let request = action_request(&server, request, segments)?;
-                    handler(request).await
+                    handler(request)
+                        .await
+                        .map(|response| server.answer(response))
                 }
             }),
         );
@@ -631,7 +644,9 @@ impl<M: Resource> ResourceRoutes<'_, M> {
                         // The query string is checked before the lookup, as `show` does.
                         let request = action_request(&server, request, segments)?;
                         let model = find::<M>(&id, request.request()).await?;
-                        handler(request, model).await
+                        handler(request, model)
+                            .await
+                            .map(|response| server.answer(response))
                     }
                 },
             ),

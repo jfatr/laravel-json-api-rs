@@ -161,9 +161,19 @@ impl JsonApiResponse {
 
     /// Adds members to the document's top-level `links`, replacing those of the same name, like
     /// `withLinks($links)` in laravel-json-api. Does nothing on a response without a document.
+    /// A custom action of a server with [`links(false)`](crate::Server::links) answers without
+    /// them.
     #[must_use]
     pub fn with_links(self, links: Map<String, Value>) -> Self {
         self.merge("links", links)
+    }
+
+    /// The response without its document's top-level `links`, for a server whose links are off.
+    pub(crate) fn without_links(mut self) -> Self {
+        if let Some(Value::Object(document)) = &mut self.document {
+            document.remove("links");
+        }
+        self
     }
 
     fn merge(mut self, member: &str, values: Map<String, Value>) -> Self {

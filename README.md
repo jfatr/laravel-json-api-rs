@@ -376,12 +376,13 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   routes do, and their errors are JSON:API documents. The handler gets an `ActionRequest`
   (the framework's request, the query parameters and the server URL) and authorizes it itself,
   as an upstream controller action does. `JsonApiResponse::resource` and `::collection`
-  (upstream's `DataResponse`) encode the answer with the request's `include` and `fields`;
+  (upstream's `DataResponse`) encode the answer with the request's `include` and `fields`,
+  each resource once (a model passed twice keeps its first position);
   `::meta` (`MetaResponse`) carries top-level meta only; `.with_meta(..)` and `.with_links(..)`
   add top-level members. A handler that writes and answers with `resource` or `collection` calls
   `ActionRequest::validate_query::<R>()` for that type first, so a bad `include` is a `400`
   before anything is saved, as the built-in writes do; a meta-only answer has nothing to check.
-- **Links** are on by default; `Server::links(false)` turns every `links` member off (the
+- **Links** are on by default; `Server::links(false)` turns every `links` member off, those a custom action adds with `.with_links(..)` included (the
   `Location` header of a `201` is still sent), like `jsonapi.links` in the PHP fork.
 
 ## Compared with laravel-json-api (PHP)

@@ -105,6 +105,21 @@ fn app_with(server: Server) -> Application {
                         .resource::<Article>()
                         .action(Method::GET, "published", published)
                         .action_with_id(Method::POST, "publish", publish)
+                        .action(
+                            Method::GET,
+                            "repeated",
+                            |request: ActionRequest| async move {
+                                // Two queries whose results overlap: articles 1 and 3, then 1 again.
+                                let mut articles = Article::query()
+                                    .filter(Article::published.eq(true))
+                                    .get()
+                                    .await?;
+                                articles.extend(
+                                    Article::query().filter(Article::id.eq(1)).get().await?,
+                                );
+                                JsonApiResponse::collection(&request, articles).await
+                            },
+                        )
                         .action(Method::GET, "stats", |_: ActionRequest| async {
                             Ok(JsonApiResponse::meta(map(json!({ "total": 3 }))))
                         })
@@ -263,7 +278,8 @@ async fn action_links_follow_the_server_options() {
     response
         .assert_ok()
         .assert_json_missing_path("data.0.links")
-        .assert_json_missing_path("data.0.relationships.author.links");
+        .assert_json_missing_path("data.0.relationships.author.links")
+        .assert_json_missing_path("links");
 }
 
 #[tokio::test]
@@ -287,4 +303,16 @@ async fn an_action_with_an_id_checks_the_query_before_finding_the_model() {
         .await
         .assert_status(400)
         .assert_json_path("errors.0.source.parameter", "limit");
+}
+
+#[tokio::test]
+async fn a_collection_holds_each_resource_once() {
+    app()
+        .get("/api/v1/articles/-actions/repeated?include=author")
+        .await
+        .assert_ok()
+        .assert_json_count_at("data", 2)
+        .assert_json_path("data.0.id", "1")
+        .assert_json_path("data.1.id", "3")
+        .assert_json_count_at("included", 2);
 }
