@@ -14,7 +14,7 @@ use laravel::http::Request;
 use laravel::model::{BelongsTo, Relation, model};
 use laravel::testing::prelude::*;
 use laravel_json_api::{Resource, Schema, Server, to_one};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 #[model(table = "articles", connection = "a")]
 pub struct Article {
@@ -68,15 +68,17 @@ impl Resource for Note {
 
 /// Article 1 belongs to `owner` on the connection named `name`.
 async fn articles(name: &str, owner: i64) -> laravel::Result<()> {
-    let connection = db::connection(name)?;
-    connection
-        .query("CREATE TABLE articles (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")
-        .statement()
+    db::connection(name)?
+        .schema()
+        .create("articles", |table| {
+            table.id();
+            table.big_integer("user_id");
+            table.string("title");
+        })
         .await?;
-    connection
-        .query("INSERT INTO articles (id, user_id, title) VALUES (1, ?, 'Rust')")
-        .bind(owner)
-        .statement()
+    db::table("articles")
+        .connection(name)
+        .insert(db::values! { id: 1, user_id: owner, title: "Rust" })
         .await?;
     Ok(())
 }
@@ -111,17 +113,25 @@ fn app_with_two_connections() -> Application {
         .create()
 }
 
-#[tokio::test]
-async fn a_related_resource_is_checked_on_the_connection_it_was_read_from() {
-    let app = app_with_two_connections();
+/// The linkage of note 1's article for the user in `x-tenant`.
+async fn article_of_note(app: &Application, tenant: &str) -> Option<Value> {
     let document = app
         .get("/api/v1/notes/1")
-        .header("x-tenant", "1")
+        .header("x-tenant", tenant)
         .await
         .assert_ok()
         .json();
+    document["data"]["relationships"]["article"]
+        .get("data")
+        .cloned()
+}
+
+#[tokio::test]
+async fn a_related_resource_is_checked_on_the_connection_it_was_read_from() {
+    let app = app_with_two_connections();
+    assert_eq!(article_of_note(&app, "1").await, Some(Value::Null));
     assert_eq!(
-        document["data"]["relationships"]["article"]["data"],
-        Value::Null
+        article_of_note(&app, "2").await,
+        Some(json!({ "type": "articles", "id": "1" }))
     );
 }
