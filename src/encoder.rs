@@ -123,23 +123,63 @@ pub(crate) async fn include<M: Resource>(
     Ok(())
 }
 
-/// The resource objects of `models` and the `included` member that `tree` asks for.
+/// The resource objects of `models`, with the counts that `withCount` asks for, and the
+/// `included` member that `tree` asks for.
+///
+/// `known` holds counts the caller already read, by relationship name, one per model in
+/// order: the index reads a sorted relationship's count in the statement that orders the
+/// page. Every other count runs its own query.
 pub(crate) async fn compound<M: Resource>(
     mut models: Vec<M>,
     tree: &IncludeTree,
     request: &Request,
     context: &Context<'_>,
+    known: &[(String, Vec<u64>)],
 ) -> laravel::Result<(Vec<Value>, Vec<Value>)> {
     // A model passed twice, such as by a custom action that joins two queries, is one resource,
     // where it first appears; a later copy loads and includes nothing.
+    // A count the caller already read follows its model.
     let mut seen = HashSet::new();
-    models.retain(|model| seen.insert(key_of(model).to_string()));
+    let first: Vec<bool> = models
+        .iter()
+        .map(|model| seen.insert(key_of(model).to_string()))
+        .collect();
+    let known: Vec<(&String, Vec<u64>)> = known
+        .iter()
+        .map(|(name, counts)| {
+            let counts = counts
+                .iter()
+                .zip(&first)
+                .filter_map(|(count, first)| first.then_some(*count))
+                .collect();
+            (name, counts)
+        })
+        .collect();
+    let mut first = first.into_iter();
+    models.retain(|_| first.next().unwrap_or(false));
     load(&mut models, tree, request, context).await?;
     let schema = schema::<M>();
-    let mut primary = models
-        .iter()
-        .map(|model| schema.resource_object(model, context))
-        .collect::<laravel::Result<Vec<_>>>()?;
+    // `Context::for_request` accepted only countable relationships of the schema.
+    let mut counted = Vec::with_capacity(context.counts.len());
+    for name in &context.counts {
+        if let Some(relationship) = schema.relationship_named(name) {
+            let counts = match known.iter().find(|(known, _)| *known == name) {
+                Some((_, counts)) => counts.clone(),
+                None => relationship.counts(&mut models, request).await?,
+            };
+            counted.push((relationship, counts));
+        }
+    }
+    let mut primary = Vec::with_capacity(models.len());
+    for (index, model) in models.iter().enumerate() {
+        let mut object = schema.resource_object(model, context)?;
+        let counts: Vec<_> = counted
+            .iter()
+            .map(|(relationship, counts)| (*relationship, counts[index]))
+            .collect();
+        schema.add_counts(&mut object, &counts, context);
+        primary.push(object);
+    }
     let mut included = Included::default();
     include(&models, tree, request, context, &mut included).await?;
     let included = included.finish(&mut primary);

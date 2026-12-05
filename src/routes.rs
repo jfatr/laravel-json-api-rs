@@ -14,15 +14,17 @@ use crate::schema::{
     query_on, schema,
 };
 use laravel::axum::extract::Request as HttpRequest;
-use laravel::db::Builder;
+use laravel::db::{AnyRow, Builder, Decode, Expr, FromRow};
 use laravel::http::{IntoResponse, Method, Request, Response, StatusCode, header};
 use laravel::model::{CreateBuilder, Fill, UpdateBuilder};
+use laravel::pagination::Paginator;
 use laravel::routing::{Params, Router};
 use laravel::validation::{InvalidInput, ValidatesRequest};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
-use std::{collections::HashSet, fmt, future::Future, marker::PhantomData, sync::Arc};
+use std::collections::{HashMap, HashSet};
+use std::{fmt, future::Future, marker::PhantomData, sync::Arc};
 
 /// A JSON:API server: the URL path its resources live under, and its options.
 ///
@@ -758,7 +760,7 @@ async fn index<M: Resource>(
     request: &Request,
 ) -> Result<JsonApiResponse, JsonApiError> {
     let parameters = parameters(request)?;
-    let (context, tree) =
+    let (mut context, tree) =
         Context::for_request::<M>(request, &parameters, server.base_url(request, 1))?;
     authorize(M::authorize(Action::Index, request)).await?;
     let schema = schema::<M>();
@@ -797,6 +799,8 @@ async fn index<M: Resource>(
     // The ordering a cursor is sealed for: each sort's direction, name and, for a column sort,
     // the column it orders by, so remapping a sort to another column refuses its old cursors.
     let mut order = Vec::with_capacity(sorts.len());
+    // The countable relationships the page is sorted by, with the count each orders by.
+    let mut sorted_counts = Vec::new();
     for (index, field) in sorts.iter().enumerate() {
         let sort = schema
             .sorts
@@ -808,6 +812,17 @@ async fn index<M: Resource>(
                     format!("Sort parameter {} is not allowed.", field.name),
                 )
             })?;
+        // A cursor reads the value of each sorted column from the last row: a count is no
+        // column of the model.
+        if cursor_paginated && sort.by_count {
+            return Err(JsonApiError::bad_parameter(
+                "sort",
+                format!(
+                    "Sort parameter {} can't page by cursor: it orders by a relationship count.",
+                    field.name
+                ),
+            ));
+        }
         // A repeated name orders its column twice, whatever the sort orders by.
         if cursor_paginated && sorts[..index].iter().any(|seen| seen.name == field.name) {
             return Err(JsonApiError::bad_parameter(
@@ -854,7 +869,20 @@ async fn index<M: Resource>(
             }
             ordered.push((&field.name, column));
         }
-        query = sort.apply(query, field.descending);
+        query = sort.apply(query, field.descending, &schema, request)?;
+        // A sort by a countable relationship writes the count it orders by, as
+        // laravel-json-api's `SortCountable` loads it with `withCount`.
+        if let Some(name) = sort.counted_relationship()
+            && let Some(relationship) = schema.relationship_named(name)
+            && relationship.is_countable()
+        {
+            if !context.counts.iter().any(|counted| counted == name) {
+                context.counts.push(name.to_owned());
+            }
+            if !sorted_counts.iter().any(|(sorted, _)| sorted == name) {
+                sorted_counts.push((name.to_owned(), relationship.inner.count_expr(request)?));
+            }
+        }
     }
     let order = order.join(",");
 
@@ -862,34 +890,33 @@ async fn index<M: Resource>(
         .base_url
         .as_ref()
         .map(|base| format!("{base}/{}", M::TYPE));
-    let (models, page) = match &schema.pagination {
-        None if parameters.page.is_empty() => (query.get().await?, None),
+    let (models, known, page) = match &schema.pagination {
+        None if parameters.page.is_empty() => {
+            let read = read_page(query, &sorted_counts, None).await?;
+            (read.models, read.known, None)
+        }
         None => {
             return Err(JsonApiError::bad_parameter(
                 "page",
                 "This resource is not paginated.",
             ));
         }
-        Some(Pagination::Page(pagination)) => match pagination.resolve(&parameters.page)? {
-            None => (query.get().await?, None),
-            Some((number, size)) => {
-                let paginator = query.paginate(size).page(number).await?;
-                let meta = json!({
-                    "currentPage": paginator.current_page(),
-                    "perPage": paginator.per_page(),
-                    "from": (!paginator.items().is_empty()).then(|| (number - 1) * size + 1),
-                    "to": (!paginator.items().is_empty()).then(|| (number - 1) * size + paginator.items().len() as u64),
-                    "total": paginator.total(),
-                    "lastPage": paginator.last_page(),
-                });
+        Some(Pagination::Page(pagination)) => {
+            let page = pagination.resolve(&parameters.page)?;
+            let read = read_page(query, &sorted_counts, page).await?;
+            let page = read.page.map(|(number, size, meta, last_page)| {
                 let links = url
                     .as_deref()
-                    .map(|url| page_links(url, request, number, size, paginator.last_page()));
-                (paginator.into_items(), Some((meta, links)))
-            }
-        },
+                    .map(|url| page_links(url, request, number, size, last_page));
+                (meta, links)
+            });
+            (read.models, read.known, page)
+        }
         Some(Pagination::Cursor(pagination)) => match cursor_request {
-            None => (query.get().await?, None),
+            None => {
+                let read = read_page(query, &sorted_counts, None).await?;
+                (read.models, read.known, None)
+            }
             Some(page) => {
                 let (models, meta, links) = cursor_page::<M>(
                     query,
@@ -907,12 +934,12 @@ async fn index<M: Resource>(
                     request,
                 )
                 .await?;
-                (models, Some((meta, links)))
+                (models, Vec::new(), Some((meta, links)))
             }
         },
     };
 
-    let (data, included) = encoder::compound(models, &tree, request, &context).await?;
+    let (data, included) = encoder::compound(models, &tree, request, &context, &known).await?;
     let mut document = document(Value::Array(data), included);
     if let Some((meta, links)) = page {
         document.insert("meta".to_owned(), json!({ "page": meta }));
@@ -921,6 +948,188 @@ async fn index<M: Resource>(
         }
     }
     Ok(JsonApiResponse::ok(Value::Object(document)))
+}
+
+/// The resources of one page of the index, the counts that the statement that ordered them
+/// read, and, when the request asks for a page, its number, size, `meta.page` and last page.
+struct IndexPage<M> {
+    models: Vec<M>,
+    known: Vec<(String, Vec<u64>)>,
+    page: Option<(u64, u64, Value, u64)>,
+}
+
+/// Read the index `query`, the page `page` of it (number and size) when the request asks for
+/// one. A sort by countable relationships, in `sorted`, reads each count in the statement that
+/// orders the page.
+async fn read_page<M: Resource>(
+    query: Builder<M>,
+    sorted: &[(String, Expr)],
+    page: Option<(u64, u64)>,
+) -> laravel::Result<IndexPage<M>> {
+    if sorted.is_empty() {
+        return Ok(match page {
+            None => IndexPage {
+                models: query.get().await?,
+                known: Vec::new(),
+                page: None,
+            },
+            Some((number, size)) => {
+                let paginator = query.paginate(size).page(number).await?;
+                let meta = page_meta(&paginator, number, size);
+                let last_page = paginator.last_page();
+                IndexPage {
+                    models: paginator.into_items(),
+                    known: Vec::new(),
+                    page: Some((number, size, meta, last_page)),
+                }
+            }
+        });
+    }
+    // The published count of a sorted relationship comes from the statement that orders the
+    // page, as `SortCountable` reads it with `withCount`: a count of its own could disagree with
+    // the order after a concurrent write. The statement selects the model's columns, as the
+    // model query does, so a `distinct` query can still order by them. Its rows are read by
+    // position: the key first, the counts last.
+    let rows = query
+        .clone()
+        .select_column(M::META.key)
+        .add_select([format!("{}.*", M::META.table)])
+        .add_select(
+            sorted
+                .iter()
+                .enumerate()
+                .map(|(index, (_, count))| count.clone().alias(format!("{COUNT_COLUMN}{index}")))
+                .collect::<Vec<_>>(),
+        );
+    let (rows, page) = match page {
+        None => (rows.get::<KeyCounts<M::Key>>().await?, None),
+        Some((number, size)) => {
+            let paginator = rows
+                .paginate::<KeyCounts<M::Key>>(size)
+                .page(number)
+                .await?;
+            let meta = page_meta(&paginator, number, size);
+            let last_page = paginator.last_page();
+            (
+                paginator.into_items(),
+                Some((number, size, meta, last_page)),
+            )
+        }
+    };
+    let (models, known) = counted_models(&query, rows, sorted).await?;
+    Ok(IndexPage {
+        models,
+        known,
+        page,
+    })
+}
+
+/// The prefix of the columns that hold the counts of an index sorted by countable
+/// relationships, followed by each sorted relationship's position.
+const COUNT_COLUMN: &str = "json_api_count_";
+
+/// A row of the statement that orders an index sorted by countable relationships: the
+/// model's key, the model's columns, then the count of each sorted relationship in the order of
+/// the sorts.
+struct KeyCounts<K> {
+    key: K,
+    counts: Vec<u64>,
+}
+
+impl<K: Decode> FromRow for KeyCounts<K> {
+    fn from_row(row: &AnyRow) -> laravel::Result<Self> {
+        // Read by position, never by name: the table's columns may have any name, a count
+        // alias's included.
+        let key = row.try_get(0)?;
+        // The counts are the trailing columns, after the table's own.
+        let names = row.column_names();
+        let sorted = names
+            .last()
+            .and_then(|name| name.strip_prefix(COUNT_COLUMN))
+            .and_then(|index| index.parse::<usize>().ok())
+            .map_or(0, |last| last + 1);
+        let first = names.len().saturating_sub(sorted);
+        if sorted == 0
+            || sorted >= names.len()
+            || names[first..]
+                .iter()
+                .enumerate()
+                .any(|(index, name)| *name != format!("{COUNT_COLUMN}{index}"))
+        {
+            return Err(laravel::Error::msg(
+                "a countable sort's row doesn't end with the count columns it selected",
+            ));
+        }
+        let counts = (first..names.len())
+            .map(|index| {
+                // A count is never negative.
+                row.try_get::<i64>(index)
+                    .map(|count| u64::try_from(count).unwrap_or_default())
+            })
+            .collect::<laravel::Result<_>>()?;
+        Ok(Self { key, counts })
+    }
+}
+
+/// The keys of a page are read through the model query in chunks of at most this many, to stay
+/// below every database's limit of bound values.
+const KEY_CHUNK: usize = 500;
+
+/// The models of `rows`, read through `query` so that its eager loads run, in the rows' order,
+/// and the count of each sorted relationship for each model, by relationship name.
+///
+/// Only the key set bounds the read: the rows already hold the query's window. A row whose
+/// model `query` no longer finds, because a concurrent write deleted it or moved it out of the
+/// query, drops from the page; the order and the counts of the others still come from one
+/// statement.
+async fn counted_models<M: Resource>(
+    query: &Builder<M>,
+    rows: Vec<KeyCounts<M::Key>>,
+    sorted: &[(String, Expr)],
+) -> laravel::Result<(Vec<M>, Vec<(String, Vec<u64>)>)> {
+    let keys: Vec<M::Key> = rows.iter().map(|row| row.key.clone()).collect();
+    let mut found = HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(KEY_CHUNK) {
+        let models = query
+            .clone()
+            .unordered()
+            .offset(0)
+            .limit(chunk.len() as u64)
+            .find_many(chunk.to_vec())
+            .await?;
+        found.extend(
+            models
+                .into_iter()
+                .map(|model| (M::META.key.get(&model).clone(), model)),
+        );
+    }
+    let mut models = Vec::with_capacity(rows.len());
+    let mut known: Vec<(String, Vec<u64>)> = sorted
+        .iter()
+        .map(|(name, _)| (name.clone(), Vec::with_capacity(rows.len())))
+        .collect();
+    for (key, row) in keys.into_iter().zip(rows) {
+        if let Some(model) = found.remove(&key) {
+            models.push(model);
+            for ((_, counts), count) in known.iter_mut().zip(row.counts) {
+                counts.push(count);
+            }
+        }
+    }
+    Ok((models, known))
+}
+
+/// The `meta.page` member of a page.
+fn page_meta<T>(paginator: &Paginator<T>, number: u64, size: u64) -> Value {
+    let count = paginator.items().len() as u64;
+    json!({
+        "currentPage": paginator.current_page(),
+        "perPage": paginator.per_page(),
+        "from": (count > 0).then(|| (number - 1) * size + 1),
+        "to": (count > 0).then(|| (number - 1) * size + count),
+        "total": paginator.total(),
+        "lastPage": paginator.last_page(),
+    })
 }
 
 /// The name a row of the index holds a sorted column under, as `cursor_paginate` reads it: a
@@ -1119,7 +1328,7 @@ async fn show<M: Resource>(
         Context::for_request::<M>(request, &parameters, server.base_url(request, 2))?;
     let model = find::<M>(id, request).await?;
     authorize(M::authorize(Action::Show(&model), request)).await?;
-    let (data, included) = encoder::compound(vec![model], &tree, request, &context).await?;
+    let (data, included) = encoder::compound(vec![model], &tree, request, &context, &[]).await?;
     let data = data.into_iter().next().unwrap_or(Value::Null);
     Ok(JsonApiResponse::ok(Value::Object(document(data, included))))
 }
@@ -1148,7 +1357,11 @@ async fn show_related<M: Resource>(
         .inner
         .related(&model, &tree, request, &context)
         .await?;
+    let meta = relationship_meta(relationship, &mut model, request).await?;
     let mut document = document(data, included);
+    if let Some(meta) = meta {
+        document.insert("meta".to_owned(), meta);
+    }
     if let Some(base) = &context.base_url {
         document.insert(
             "links".to_owned(),
@@ -1175,6 +1388,12 @@ async fn show_relationship<M: Resource>(
             "Relationship routes do not support include.",
         ));
     }
+    if !parameters.with_count.is_empty() {
+        return Err(JsonApiError::bad_parameter(
+            crate::query::WITH_COUNT,
+            "Relationship routes do not support withCount.",
+        ));
+    }
     // Validates `fields`, though this route answers resource identifiers, and records the
     // related resources the related type's scope hides.
     let (context, _) = relationship
@@ -1186,8 +1405,25 @@ async fn show_relationship<M: Resource>(
         request,
     ))
     .await?;
-    let document = relationship_document(server, relationship, model, request, &context).await?;
+    let document =
+        relationship_document(server, relationship, model, request, &context, true).await?;
     Ok(JsonApiResponse::ok(Value::Object(document)))
+}
+
+/// The top-level `meta` of a related resource or relationship route: the relationship's count,
+/// when it is countable in its routes, as laravel-json-api's `QueryToMany` loads it.
+async fn relationship_meta<M: Resource>(
+    relationship: &Relationship<M>,
+    model: &mut M,
+    request: &Request,
+) -> laravel::Result<Option<Value>> {
+    if !relationship.is_countable_in_relationship() {
+        return Ok(None);
+    }
+    let counts = relationship
+        .counts(std::slice::from_mut(model), request)
+        .await?;
+    Ok(counts.first().map(|count| relationship.count_meta(*count)))
 }
 
 /// Reject a write whose body isn't a JSON:API document.
@@ -1519,7 +1755,7 @@ async fn single<M: Resource>(
     context: &Context<'_>,
     tree: &IncludeTree,
 ) -> Result<Map<String, Value>, JsonApiError> {
-    let (data, included) = encoder::compound(vec![model], tree, request, context).await?;
+    let (data, included) = encoder::compound(vec![model], tree, request, context, &[]).await?;
     Ok(document(
         data.into_iter().next().unwrap_or(Value::Null),
         included,
@@ -1717,13 +1953,15 @@ async fn destroy<M: Resource>(
 }
 
 /// The resource linkage document of `name` for the model with key `id`, as the relationship
-/// route answers it, without the related resources the related type's scope hides.
+/// route answers it, without the related resources the related type's scope hides. With
+/// `counted`, the top-level `meta` holds the relationship's count ([`relationship_meta`]).
 async fn relationship_document<M: Resource>(
     server: &Server,
     relationship: &Relationship<M>,
     mut model: M,
     request: &Request,
     context: &Context<'_>,
+    counted: bool,
 ) -> laravel::Result<Map<String, Value>> {
     relationship
         .load_alone(std::slice::from_mut(&mut model), request, context)
@@ -1736,6 +1974,9 @@ async fn relationship_document<M: Resource>(
             .linkage(&model, &relationship.name, context)
             .unwrap_or(Value::Null),
     );
+    if counted && let Some(meta) = relationship_meta(relationship, &mut model, request).await? {
+        document.insert("meta".to_owned(), meta);
+    }
     if let Some(base) = server.base_url(request, 4) {
         let (name, id) = (&relationship.name, key_of(&model));
         let url = format!("{base}/{}/{id}", M::TYPE);
@@ -1764,6 +2005,12 @@ async fn write_relationship<M: Resource>(
         return Err(JsonApiError::bad_parameter(
             "include",
             "Relationship routes do not support include.",
+        ));
+    }
+    if !parameters.with_count.is_empty() {
+        return Err(JsonApiError::bad_parameter(
+            crate::query::WITH_COUNT,
+            "Relationship routes do not support withCount.",
         ));
     }
     let (context, _) = relationship
@@ -1823,7 +2070,7 @@ async fn write_relationship<M: Resource>(
         if relationship.inner.stored_ids(stored.clone()).await? == requested {
             return Ok(None);
         }
-        relationship_document(server, relationship, stored, request, &context)
+        relationship_document(server, relationship, stored, request, &context, false)
             .await
             .map(Some)
     };

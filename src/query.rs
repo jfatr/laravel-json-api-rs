@@ -1,4 +1,5 @@
-//! The JSON:API query parameters: `include`, `fields[type]`, `sort`, `filter[..]` and `page[..]`.
+//! The JSON:API query parameters: `include`, `fields[type]`, `sort`, `filter[..]` and `page[..]`,
+//! and the implementation-specific `withCount`.
 
 use crate::error::JsonApiError;
 use serde_json::{Map, Value};
@@ -57,7 +58,12 @@ impl IncludeTree {
 }
 
 /// The JSON:API query parameters of one request.
+///
+/// The struct is non-exhaustive, so later parameters can be added without breaking callers:
+/// build one with [`QueryParameters::from_query`], or from `QueryParameters::default()` by
+/// assigning its fields.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct QueryParameters {
     /// The dotted include paths, in request order.
     pub include: Vec<String>,
@@ -69,6 +75,9 @@ pub struct QueryParameters {
     pub filter: Map<String, Value>,
     /// The `page` member, such as `number` and `size`.
     pub page: Map<String, Value>,
+    /// The relationships whose related resources to count, from the implementation-specific
+    /// `withCount` parameter, such as `withCount=comments,tags`, in request order.
+    pub with_count: Vec<String>,
 }
 
 impl QueryParameters {
@@ -76,12 +85,14 @@ impl QueryParameters {
     /// `include=author&fields[posts]=title&sort=-createdAt&filter[status]=open&page[size]=10`.
     ///
     /// A leading `?` is optional. Implementation-specific parameters, whose name is a legal
-    /// member name with a character outside a-z (such as `fooBar` or `0`), are ignored.
+    /// member name with a character outside a-z (such as `fooBar` or `0`), are ignored, except
+    /// `withCount`, a comma-separated list of relationships to count.
     ///
     /// # Errors
     ///
     /// Returns a `400` whose error names the parameter when a family has the wrong shape, such
-    /// as `include[]=x`, `fields=title` or `filter=x`, or when a bracketed name is malformed. It
+    /// as `include[]=x`, `fields=title`, `filter=x` or `withCount[]=x`, or when a bracketed name
+    /// is malformed. It
     /// also returns a `400` for an empty name and for any other parameter: an unknown name made
     /// only of a-z, which JSON:API 1.0 reserves (such as `limit`), or a name that isn't a legal
     /// member name (such as `_x`).
@@ -148,6 +159,22 @@ impl QueryParameters {
             }
         }
 
+        if let Some(value) = tree.get(WITH_COUNT) {
+            let text = value.as_str().ok_or_else(|| {
+                JsonApiError::bad_parameter(WITH_COUNT, "The withCount parameter must be a string.")
+            })?;
+            // Every entry counts, an empty one included, so `comments,` names an empty
+            // relationship that validation rejects, as laravel-json-api's
+            // `AllowedCountableFields` does; only a wholly empty value counts nothing.
+            if !text.trim().is_empty() {
+                for name in text.split(',').map(str::trim) {
+                    if !parameters.with_count.iter().any(|known| known == name) {
+                        parameters.with_count.push(name.to_owned());
+                    }
+                }
+            }
+        }
+
         for (family, target) in [
             ("filter", &mut parameters.filter),
             ("page", &mut parameters.page),
@@ -187,6 +214,10 @@ pub(crate) fn split_list(text: &str) -> Vec<String> {
 /// The query parameter families JSON:API 1.0 defines.
 const FAMILIES: [&str; 5] = ["include", "fields", "sort", "filter", "page"];
 
+/// The implementation-specific parameter that names the relationships to count, as
+/// laravel-json-api names it.
+pub(crate) const WITH_COUNT: &str = "withCount";
+
 /// Whether `name` is a legal member name (JSON:API 1.0, Member Names): not empty; letters,
 /// digits and characters from U+0080 on, with `-`, `_` and space allowed only in the middle.
 fn is_member_name(name: &str) -> bool {
@@ -225,7 +256,7 @@ fn parse_brackets(query: &str) -> Result<Map<String, Value>, JsonApiError> {
                 "The parameter name is empty.",
             ));
         }
-        let family = FAMILIES.contains(&head);
+        let family = FAMILIES.contains(&head) || head == WITH_COUNT;
         let mut path = vec![];
         while !rest.is_empty() {
             let malformed =
@@ -397,6 +428,22 @@ mod tests {
             let error = QueryParameters::from_query(query).unwrap_err();
             let source = error.errors()[0].source.as_ref().unwrap();
             assert_eq!(source.parameter.as_deref(), Some(parameter), "{query}");
+        }
+    }
+
+    #[test]
+    fn reads_with_count() {
+        let parameters =
+            QueryParameters::from_query("withCount=comments,%20tags,comments").unwrap();
+        assert_eq!(parameters.with_count, ["comments", "tags"]);
+        let parameters = QueryParameters::from_query("withCount=comments,").unwrap();
+        assert_eq!(parameters.with_count, ["comments", ""]);
+        let parameters = QueryParameters::from_query("withCount=").unwrap();
+        assert!(parameters.with_count.is_empty());
+        for query in ["withCount[]=comments", "withCount[a]=comments"] {
+            let error = QueryParameters::from_query(query).unwrap_err();
+            let source = error.errors()[0].source.as_ref().unwrap();
+            assert_eq!(source.parameter.as_deref(), Some("withCount"), "{query}");
         }
     }
 

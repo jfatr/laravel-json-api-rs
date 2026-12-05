@@ -4,7 +4,9 @@ use laravel::http::Request;
 use laravel::model::{BelongsTo, HasMany, create, model};
 use laravel::validation::Sometimes;
 use laravel::{Application, db};
-use laravel_json_api::{Action, Filter, PagePagination, Resource, Schema, Server, to_many, to_one};
+use laravel_json_api::{
+    Action, Filter, PagePagination, Resource, Schema, Server, Sort, to_many, to_one,
+};
 
 #[model]
 pub struct User {
@@ -47,7 +49,12 @@ impl Resource for User {
     fn schema() -> Schema<Self> {
         Schema::new()
             .hidden(["email"])
-            .relationship(to_many!("posts", User::posts))
+            .relationship(
+                to_many!("posts", User::posts)
+                    .countable()
+                    .count_as("total")
+                    .dont_count_in_relationship(),
+            )
             .filter(Filter::search("name", |text| User::name.contains(text)))
     }
 }
@@ -62,13 +69,15 @@ impl Resource for Post {
                 post.title.chars().take(2).collect::<String>().into()
             })
             .relationship(to_one!("author", Post::user))
-            .relationship(to_many!("comments", Post::comments))
+            .relationship(to_many!("comments", Post::comments).countable())
             .filter(Filter::where_id_in())
             .filter(Filter::where_("published", Post::published))
             .filter(Filter::where_in("viewCount", Post::view_count))
             .filter(Filter::where_has("author", Post::user))
             .filter(Filter::search("search", |text| Post::title.contains(text)))
             .sortable(["title", "viewCount"])
+            .sort(Sort::with_count("commentsCount", Post::comments))
+            .sort(Sort::countable("comments"))
             .default_sort("id")
             .paginate(PagePagination::new(2).max_size(50).only_when_requested())
             .max_depth(2)
@@ -83,15 +92,35 @@ impl Resource for Post {
     }
 
     fn scope(request: &Request, query: db::Builder<Self>) -> laravel::Result<db::Builder<Self>> {
-        Ok(
-            match request
-                .header("x-tenant")
-                .and_then(|tenant| tenant.parse::<i64>().ok())
-            {
-                Some(user) => query.filter(Post::user_id.eq(user)),
-                None => query,
-            },
-        )
+        let query = match request
+            .header("x-tenant")
+            .and_then(|tenant| tenant.parse::<i64>().ok())
+        {
+            Some(user) => query.filter(Post::user_id.eq(user)),
+            None => query,
+        };
+        // A scope may window the query itself: `x-skip` skips that many posts, and `x-limit`
+        // keeps that many.
+        let query = match request
+            .header("x-skip")
+            .and_then(|skip| skip.parse::<u64>().ok())
+        {
+            Some(skip) => query.limit(100).offset(skip),
+            None => query,
+        };
+        let query = match request
+            .header("x-limit")
+            .and_then(|limit| limit.parse::<u64>().ok())
+        {
+            Some(limit) => query.limit(limit),
+            None => query,
+        };
+        // And it may eager-load a relation, whose linkage the resource objects then show.
+        Ok(if request.header("x-with-author").is_some() {
+            query.with(Post::user)
+        } else {
+            query
+        })
     }
 }
 
@@ -101,8 +130,22 @@ impl Resource for Comment {
     fn schema() -> Schema<Self> {
         Schema::new()
             .hidden(["post_id", "user_id"])
-            .relationship(to_one!("post", Comment::post))
+            // `countable` on a to-one relationship has no effect: only to-many ones count.
+            .relationship(to_one!("post", Comment::post).countable())
             .relationship(to_one!("author", Comment::user))
+    }
+
+    /// Hides the comments of the user the `x-hide-commenter` header names.
+    fn scope(request: &Request, query: db::Builder<Self>) -> laravel::Result<db::Builder<Self>> {
+        Ok(
+            match request
+                .header("x-hide-commenter")
+                .and_then(|user| user.parse::<i64>().ok())
+            {
+                Some(user) => query.filter(Comment::user_id.ne(user)),
+                None => query,
+            },
+        )
     }
 }
 

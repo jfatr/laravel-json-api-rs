@@ -11,7 +11,7 @@ writes and error objects with `source.pointer`.
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.2", features = ["database-sqlite"] }
-laravel-json-api = "0.2"
+laravel-json-api = "0.3"
 ```
 
 Requires Rust 1.99 and laravel-rust 0.2. The dependency on laravel-rust is a caret
@@ -27,7 +27,7 @@ use laravel::routing::Router;
 use laravel::validation::{Rule, Rules, Sometimes, ValidatesRequest};
 use laravel_json_api::{
     Action, ActionRequest, Filter, JsonApiError, JsonApiResponse, PagePagination, RenameAll, Resource, Schema,
-    Server, belongs_to_many, to_many, to_one,
+    Server, Sort, belongs_to_many, to_many, to_one,
 };
 use serde_json::{Map, json};
 
@@ -61,7 +61,7 @@ impl Resource for Post {
             .relationship(to_one!("author", Post::user, foreign_key = Post::user_id))
             // For a `#[belongs_to(owner_key = ..)]` relation, name the related column too:
             // `to_one!("editor", Post::editor, foreign_key = Post::editor_code, owner_key = User::code)`.
-            .relationship(to_many!("comments", Post::comments, foreign_key = Comment::post_id))
+            .relationship(to_many!("comments", Post::comments, foreign_key = Comment::post_id).countable()) // ?withCount=comments
             // Likewise `local_key = Post::code` for a `#[has_many(local_key = ..)]` relation.
             .relationship(belongs_to_many!("tags", Post::tags))
             .filter(Filter::where_id_in())
@@ -69,6 +69,7 @@ impl Resource for Post {
             .filter(Filter::where_has("author", Post::user))
             .filter(Filter::search("search", |text| Post::title.contains(text)))
             .sortable(["title", "viewCount"])
+            .sort(Sort::countable_as("commentsCount", "comments")) // ?sort=-commentsCount
             .default_sort("-id")
             .paginate(PagePagination::new(15).max_size(100))
             // or by cursor: .paginate(laravel_json_api::CursorPagination::new(15).max_limit(100))
@@ -194,9 +195,9 @@ That registers, under `/api/v1`:
 
 | Route | Action |
 | --- | --- |
-| `GET /posts` | index: `include`, `fields[type]`, `sort`, `filter[..]`, `page[number]` and `page[size]` (or `page[after]`, `page[before]` and `page[limit]` with cursor pagination) |
-| `GET /posts/{id}` | show, with `include` and `fields` |
-| `GET /posts/{id}/{relationship}` | the related resources, with `include` and `fields` |
+| `GET /posts` | index: `include`, `fields[type]`, `sort`, `filter[..]`, `page[number]` and `page[size]` (or `page[after]`, `page[before]` and `page[limit]` with cursor pagination), `withCount` |
+| `GET /posts/{id}` | show, with `include`, `fields` and `withCount` |
+| `GET /posts/{id}/{relationship}` | the related resources, with `include`, `fields` and `withCount` |
 | `GET /posts/{id}/relationships/{relationship}` | the relationship's linkage |
 | `POST /posts` | store (opt-in with `store` or `store_with`) |
 | `PATCH /posts/{id}` | update (opt-in with `update` or `update_with`) |
@@ -251,6 +252,35 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 - **Relationships** wrap the model's relation methods. `to_one!` and `to_many!` read the relation
   field (`BelongsTo<T>`, `BelongsTo<Option<T>>`, `HasOne`, `HasMany`, `BelongsToMany`, …), so
   linkage is written for every relationship that is loaded and left out otherwise.
+- **Countable relationships**: `.countable()` on a to-many relationship (it can't be counted by
+  default, as upstream, and a to-one relationship never is) lets the implementation-specific `withCount` parameter name it, such as
+  `?withCount=comments,tags` on the index, show, store, update and related resource routes. Each
+  primary resource then carries the count in the relationship object's `meta`
+  (`"comments": { "meta": { "count": 2 }, … }`); included resources aren't counted. A name that
+  isn't a countable relationship is a `400` whose `source.parameter` is `withCount` ("Field foo is
+  not countable."), and so is an empty entry (`withCount=comments,`), as upstream. The related resource and relationship routes of a countable relationship add
+  the count to their top-level `meta` (the relationship route itself rejects `withCount` with a `400`), unless `.dont_count_in_relationship()` turns that off
+  (`.always_count_in_relationship()` is the default). `.count_as("total")` names the meta member
+  of that relationship instead of `count`: the PHP `countAs` renames the Eloquent attribute, which
+  has no counterpart here, while the member's name is global there (`withCountMetaKey`). Counts
+  run one `ModelList::load_count` query per relationship and follow the relation as its linkage
+  and includes load it, under the related type's `Resource::scope` for the request. Like
+  upstream's eager loads, they're separate queries, so a write between them can make a count
+  differ from the included or linked resources. `Sort::with_count("commentsCount", Post::comments)`
+  (`SortWithCount`) and `Sort::countable("comments")` / `Sort::countable_as(name, "comments")`
+  (`SortCountable`) order the index by a relation count (`Sort::with_count` counts the relation
+  alone; `Sort::countable` counts what the related type's `Resource::scope` keeps, as its
+  linkage shows); a `Sort::countable` sort also writes the
+  count to each resource's relationship `meta`, as upstream's `SortCountable` loads it with
+  `withCount`. That count is a column of the statement that orders the page, so it always agrees
+  with the order, even with `withCount` naming the same relationship. The models are then read by
+  key through the same query, so its eager loads run; one that a concurrent write deleted or
+  moved out of the query in between drops from the page. The page is read twice because
+  laravel-rust 0.2 can't add a column to a model query, nor run a model query's eager loads on
+  rows another query read; with either, one statement could read the models and their counts.
+  A cursor reads each sorted value from a model column, so a cursor page sorted by either count
+  is a `400` on `sort`. The relationship write routes reject `withCount` too, and their
+  linkage answers carry no count.
 - **Includes** load one level at a time with `ModelList::load` — one query per relationship per
   level, never per row — and are validated against the relationships and `max_depth` (1 by
   default, as upstream). A resource reached by several paths is included once, with the linkage of
@@ -422,7 +452,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | ✓ (`update_relationships`; `belongs_to_many!`, or a declared `foreign_key` for `belongs_to`, with `owner_key` when the relation has one, and `has_many`, with `local_key` when the relation has one) |
 | Related identifiers in a request document checked for type (`422`) and existence (`404`) | ✓ | ✓ (existence under the related type's `Resource::scope`) |
 | Linkage of an unloaded `belongs_to` from its foreign key | ✓ | ✓ with a declared `foreign_key` that holds the related key (otherwise, and with `owner_key`, linkage only when loaded); `null` when the related type's `Resource::scope` hides it |
-| `withCount` / countable relationships | ✓ | — |
+| `withCount` / countable relationships (`countable`, `countAs`, `alwaysCountInRelationship`, `SortWithCount`, `SortCountable`) | ✓ | ✓ (`count_as` names the meta member; counts under the related type's `Resource::scope`; a count sort can't page by cursor) |
 | Meta per resource (`JsonApiResource::meta`) | ✓ | ✓ (`Schema::meta`); per-resource `links` — |
 | Custom actions (`$actions->post('search')`, `->withId()->post('publish')`) | ✓ | ✓ (`action`, `action_with_id`, under `-actions`; a handler that writes and answers with `resource`/`collection` calls `ActionRequest::validate_query::<R>()` first) |
 | `DataResponse`, `MetaResponse`, `withMeta`, `withLinks` | ✓ | ✓ (`JsonApiResponse::resource`, `::collection`, `::meta`, `.with_meta`, `.with_links`) |

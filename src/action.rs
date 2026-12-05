@@ -73,8 +73,8 @@ impl ActionRequest {
     ///
     /// # Errors
     ///
-    /// A `400` whose `source.parameter` names `include` or `fields[type]` when they aren't valid
-    /// for `R`.
+    /// A `400` whose `source.parameter` names `include`, `fields[type]` or `withCount` when they
+    /// aren't valid for `R`.
     pub fn validate_query<R: Resource>(&self) -> Result<(), JsonApiError> {
         self.context::<R>().map(drop)
     }
@@ -93,7 +93,7 @@ impl JsonApiResponse {
     ///
     /// # Errors
     ///
-    /// A `400` when `include` or `fields` isn't valid for `M`, the database error of loading
+    /// A `400` when `include`, `fields` or `withCount` isn't valid for `M`, the database error of loading
     /// the included resources, and a `500` when a model can't be encoded with its schema, such
     /// as a serialized key that belongs to no column (a field-level `#[serde(rename)]`) or a
     /// serialization error.
@@ -103,7 +103,7 @@ impl JsonApiResponse {
     ) -> Result<Self, JsonApiError> {
         let (context, tree) = request.context::<M>()?;
         let (data, included) =
-            encoder::compound(vec![model], &tree, &request.request, &context).await?;
+            encoder::compound(vec![model], &tree, &request.request, &context, &[]).await?;
         let data = data.into_iter().next().unwrap_or(Value::Null);
         Ok(Self::ok(Value::Object(document(data, included))))
     }
@@ -116,7 +116,7 @@ impl JsonApiResponse {
     ///
     /// # Errors
     ///
-    /// A `400` when `include` or `fields` isn't valid for `M`, the database error of loading
+    /// A `400` when `include`, `fields` or `withCount` isn't valid for `M`, the database error of loading
     /// the included resources, and a `500` when a model can't be encoded with its schema, such
     /// as a serialized key that belongs to no column (a field-level `#[serde(rename)]`) or a
     /// serialization error.
@@ -125,7 +125,8 @@ impl JsonApiResponse {
         models: Vec<M>,
     ) -> Result<Self, JsonApiError> {
         let (context, tree) = request.context::<M>()?;
-        let (data, included) = encoder::compound(models, &tree, &request.request, &context).await?;
+        let (data, included) =
+            encoder::compound(models, &tree, &request.request, &context, &[]).await?;
         Ok(Self::ok(Value::Object(document(
             Value::Array(data),
             included,

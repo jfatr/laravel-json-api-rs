@@ -7,7 +7,7 @@ use crate::query::IncludeTree;
 use crate::schema::{
     Context, Resource, column_of, connection_of, key_of, query_on, related_connection, schema,
 };
-use laravel::db::{Builder, IntoExpr, Values};
+use laravel::db::{Builder, Expr, IntoExpr, Values};
 use laravel::http::Request;
 use laravel::model::{
     Column, ComparableTo, IntoEager, IntoKeys, ManyToMany, Model, ModelList, Relation,
@@ -31,6 +31,13 @@ pub type LoadedMany<M, R> = for<'a> fn(&'a M) -> Option<&'a [R]>;
 /// every relation field of `#[model]` is unloaded by default.
 pub type UnloadOne<M> = fn(&mut M);
 
+/// Reads the number of related resources that a count query loaded into a model, such as
+/// `|post| post.comments.count()`.
+pub type CountOf<M> = fn(&M) -> u64;
+
+/// The meta member that holds a relationship's count, as in laravel-json-api.
+const COUNT_KEY: &str = "count";
+
 /// A relationship of a resource type, by its public name.
 ///
 /// Build one with [`to_one!`](crate::to_one) or [`to_many!`](crate::to_many), which read the
@@ -42,6 +49,10 @@ pub struct Relationship<M> {
     pub(crate) includable: bool,
     pub(crate) unload: Option<UnloadOne<M>>,
     pub(crate) inner: Arc<dyn AnyRelationship<M>>,
+    count: Option<CountOf<M>>,
+    countable: bool,
+    count_in_relationship: Option<bool>,
+    count_as: Option<String>,
 }
 
 impl<M> Clone for Relationship<M> {
@@ -51,6 +62,10 @@ impl<M> Clone for Relationship<M> {
             includable: self.includable,
             unload: self.unload,
             inner: Arc::clone(&self.inner),
+            count: self.count,
+            countable: self.countable,
+            count_in_relationship: self.count_in_relationship,
+            count_as: self.count_as.clone(),
         }
     }
 }
@@ -62,8 +77,10 @@ impl<M> fmt::Debug for Relationship<M> {
             .field("type", &self.inner.related_type())
             .field("many", &self.inner.is_many())
             .field("includable", &self.includable)
-            .field("unloads", &self.unload.is_some())
-            .finish()
+            .field("countable", &self.countable)
+            .field("count_in_relationship", &self.count_in_relationship)
+            .field("count_as", &self.count_as)
+            .finish_non_exhaustive()
     }
 }
 
@@ -293,6 +310,10 @@ impl<M: Resource> Relationship<M> {
                 loaded,
                 writer,
             }),
+            count: None,
+            countable: false,
+            count_in_relationship: None,
+            count_as: None,
         }
     }
 
@@ -315,6 +336,60 @@ impl<M: Resource> Relationship<M> {
         self
     }
 
+    /// Read the relation's count from the model, such as `|post| post.comments.count()`.
+    /// [`to_many!`](crate::to_many) sets it for you; a relationship needs it to be
+    /// [`countable`](Self::countable).
+    #[must_use = "Relationship is a builder: use the returned relationship"]
+    pub fn count_with(mut self, count: CountOf<M>) -> Self {
+        self.count = Some(count);
+        self
+    }
+
+    /// Allow the `withCount` query parameter to name this to-many relationship, which writes
+    /// the number of related resources to the relationship's `meta.count`, and add that count
+    /// to the top-level `meta` of its related resource and relationship routes. Relationships
+    /// can't be counted by default, as in laravel-json-api.
+    ///
+    /// It applies only to a to-many relationship that reads its count: one built with
+    /// [`to_many!`](crate::to_many), or given [`count_with`](Self::count_with). A to-one
+    /// relationship stays uncountable, as laravel-json-api offers counting on to-many
+    /// relationships only. The count follows the relation as its linkage and includes load it.
+    #[must_use = "Relationship is a builder: use the returned relationship"]
+    pub fn countable(mut self) -> Self {
+        self.countable = true;
+        self
+    }
+
+    /// Reject `withCount` for this relationship: the default.
+    #[must_use = "Relationship is a builder: use the returned relationship"]
+    pub fn cannot_count(mut self) -> Self {
+        self.countable = false;
+        self
+    }
+
+    /// Always add the count to the top-level `meta` of the related resource and relationship
+    /// routes of a countable relationship: the default.
+    #[must_use = "Relationship is a builder: use the returned relationship"]
+    pub fn always_count_in_relationship(mut self) -> Self {
+        self.count_in_relationship = Some(true);
+        self
+    }
+
+    /// Leave the count out of the related resource and relationship routes, which then run no
+    /// count query. `withCount` still counts the relationship.
+    #[must_use = "Relationship is a builder: use the returned relationship"]
+    pub fn dont_count_in_relationship(mut self) -> Self {
+        self.count_in_relationship = Some(false);
+        self
+    }
+
+    /// Name the `meta` member that holds this relationship's count, instead of `count`.
+    #[must_use = "Relationship is a builder: use the returned relationship"]
+    pub fn count_as(mut self, name: impl Into<String>) -> Self {
+        self.count_as = Some(name.into());
+        self
+    }
+
     /// The public name.
     pub fn name(&self) -> &str {
         &self.name
@@ -323,6 +398,48 @@ impl<M: Resource> Relationship<M> {
     /// The resource type of the related resources.
     pub fn related_type(&self) -> &'static str {
         self.inner.related_type()
+    }
+
+    /// Whether `withCount` may name this relationship: it is [`countable`](Self::countable),
+    /// to-many and reads its count.
+    pub fn is_countable(&self) -> bool {
+        self.countable && self.inner.is_many() && self.count.is_some()
+    }
+
+    /// Whether the related resource and relationship routes add the count to their `meta`.
+    pub fn is_countable_in_relationship(&self) -> bool {
+        self.is_countable() && self.count_in_relationship.unwrap_or(true)
+    }
+
+    /// The reader of a countable relationship's count.
+    pub(crate) fn counter(&self) -> laravel::Result<CountOf<M>> {
+        self.count.ok_or_else(|| {
+            laravel::Error::msg(format!(
+                "the {} relationship of {} is countable but can't read its count: build it with \
+                 `to_many!` or give it `count_with`",
+                self.name,
+                M::TYPE
+            ))
+        })
+    }
+
+    /// The `meta` member of a count, such as `{"count": 3}`.
+    pub(crate) fn count_meta(&self, count: u64) -> Value {
+        let key = self.count_as.as_deref().unwrap_or(COUNT_KEY);
+        serde_json::json!({ key: count })
+    }
+
+    /// Count the related resources of `models` through the relation under the related type's
+    /// [`Resource::scope`] for the request, as its linkage and includes load them, and return
+    /// each model's count in order.
+    pub(crate) async fn counts(
+        &self,
+        models: &mut [M],
+        request: &Request,
+    ) -> laravel::Result<Vec<u64>> {
+        let read = self.counter()?;
+        self.inner.load_count(models, request).await?;
+        Ok(models.iter().map(read).collect())
     }
 }
 
@@ -385,6 +502,18 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
         request: &'a Request,
         context: &'a Context,
     ) -> BoxFuture<'a, laravel::Result<Vec<usize>>>;
+
+    /// Count the related rows of every model that the related type's scope keeps for the
+    /// request, with one query.
+    fn load_count<'a>(
+        &'a self,
+        models: &'a mut [M],
+        request: &'a Request,
+    ) -> BoxFuture<'a, laravel::Result<()>>;
+
+    /// The number of related rows of the query's row that the related type's scope keeps for
+    /// the request, as a subquery.
+    fn count_expr(&self, request: &Request) -> laravel::Result<Expr>;
 
     /// Add the related resources of `parents`, which hold the relation, to `included`, and
     /// follow the include paths below them.
@@ -900,6 +1029,50 @@ where
         })
     }
 
+    fn load_count<'a>(
+        &'a self,
+        models: &'a mut [M],
+        request: &'a Request,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async move {
+            if models.is_empty() {
+                return Ok(());
+            }
+            // The scope constrains the count as it constrains the load (`load`), so the count
+            // matches the linkage and includes of the relation.
+            let mut failure = None;
+            let scoped = self
+                .relation
+                .query(|query| match R::scope(request, query.clone()) {
+                    Ok(scoped) => scoped,
+                    Err(error) => {
+                        failure = Some(error);
+                        query
+                    }
+                });
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            models.load_count(scoped).await
+        })
+    }
+
+    fn count_expr(&self, request: &Request) -> laravel::Result<Expr> {
+        let query = query_on::<R>(None);
+        let unscoped = format!("{query:?}");
+        let scoped = R::scope(request, query)?;
+        // `Builder`'s `Debug` prints the select (columns, clauses and bindings): the same output
+        // means the scope keeps every row. A count subquery takes a condition, not a query, so
+        // a scope that narrows the rows constrains the count by key.
+        if format!("{scoped:?}") == unscoped {
+            return Ok(self.relation.count().into_expr());
+        }
+        Ok(self
+            .relation
+            .count_where(R::META.key.is_in(scoped.select_column(R::META.key)))
+            .into_expr())
+    }
+
     fn include<'a>(
         &'a self,
         parents: &'a [M],
@@ -941,7 +1114,7 @@ where
                 .into_iter()
                 .cloned()
                 .collect();
-            let (data, included) = encoder::compound(related, tree, request, context).await?;
+            let (data, included) = encoder::compound(related, tree, request, context, &[]).await?;
             let data = if self.is_many() {
                 Value::Array(data)
             } else {
@@ -1542,7 +1715,8 @@ macro_rules! to_one {
 /// `#[belongs_to_many]`.
 ///
 /// `to_many!("comments", Post::comments)` exposes the `comments` relation of `Post`. The model
-/// must be named by a single identifier, so import it first.
+/// must be named by a single identifier, so import it first. The relationship reads its count
+/// from the field, so it can be made [`countable`](Relationship::countable).
 ///
 /// `to_many!("comments", Post::comments, foreign_key = Comment::post_id)` declares the foreign
 /// key of a `#[has_many]` relation on the related model, which makes the relationship writable
@@ -1556,6 +1730,7 @@ macro_rules! to_many {
         $crate::Relationship::to_many($name, $model::$field, |model: &$model| {
             model.$field.try_loaded()
         })
+        .count_with(|model: &$model| model.$field.count())
     };
     ($name:expr, $model:ident :: $field:ident, foreign_key = $related:ident :: $column:ident) => {
         $crate::Relationship::has_many(
@@ -1564,6 +1739,7 @@ macro_rules! to_many {
             |model: &$model| model.$field.try_loaded(),
             $related::$column,
         )
+        .count_with(|model: &$model| model.$field.count())
     };
     (
         $name:expr,
@@ -1578,6 +1754,7 @@ macro_rules! to_many {
             $related::$column,
             $owner::$key,
         )
+        .count_with(|model: &$model| model.$field.count())
     };
 }
 
@@ -1585,12 +1762,14 @@ macro_rules! to_many {
 /// writes go to the join table ([`Relationship::belongs_to_many`]).
 ///
 /// `belongs_to_many!("tags", Post::tags)` exposes the `tags` relation of `Post`. The model must
-/// be named by a single identifier, so import it first.
+/// be named by a single identifier, so import it first. The relationship reads its count from the
+/// field, so it can be made [`countable`](Relationship::countable).
 #[macro_export]
 macro_rules! belongs_to_many {
     ($name:expr, $model:ident :: $field:ident) => {
         $crate::Relationship::belongs_to_many($name, $model::$field, |model: &$model| {
             model.$field.try_loaded()
         })
+        .count_with(|model: &$model| model.$field.count())
     };
 }

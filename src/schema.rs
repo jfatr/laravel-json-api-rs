@@ -525,10 +525,33 @@ impl<M: Resource> Schema<M> {
                 .filter(|meta| !meta.is_empty()),
         })
     }
+
+    /// Write each relationship's count, in `counts` by name, to its relationship object's
+    /// `meta`, unless the sparse fieldset leaves the relationship out.
+    pub(crate) fn add_counts(
+        &self,
+        object: &mut ResourceObject,
+        counts: &[(&Relationship<M>, u64)],
+        context: &Context<'_>,
+    ) {
+        for (relationship, count) in counts {
+            if !context.wants(M::TYPE, &relationship.name) {
+                continue;
+            }
+            let member = object
+                .relationships
+                .entry(relationship.name.clone())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(member) = member {
+                member.insert("meta".to_owned(), relationship.count_meta(*count));
+            }
+        }
+    }
 }
 
 /// What every resource object of one response depends on: the request, its links, sparse
-/// fieldsets and the related resources that their type's scope hides.
+/// fieldsets, the related resources that their type's scope hides, and the relationships of the
+/// primary data to count.
 #[derive(Debug, Clone)]
 pub(crate) struct Context<'r> {
     /// The request the response answers, which per-resource meta reads.
@@ -537,6 +560,8 @@ pub(crate) struct Context<'r> {
     pub(crate) base_url: Option<String>,
     pub(crate) fields: HashMap<String, HashSet<String>>,
     visibility: Arc<Mutex<Visibility>>,
+    /// The countable relationships of the primary data that `withCount` names.
+    pub(crate) counts: Vec<String>,
 }
 
 /// What `Resource::scope` hid among the related resources of one response.
@@ -623,12 +648,35 @@ impl<'r> Context<'r> {
                 }
             }
         }
+        let mut uncountable: Vec<&str> = parameters
+            .with_count
+            .iter()
+            .filter(|name| {
+                schema
+                    .relationship_named(name)
+                    .is_none_or(|relationship| !relationship.is_countable())
+            })
+            .map(String::as_str)
+            .collect();
+        if !uncountable.is_empty() {
+            // As laravel-json-api's `AllowedCountableFields` rule words it.
+            uncountable.sort_unstable();
+            let detail = match uncountable.as_slice() {
+                [name] => format!("Field {name} is not countable."),
+                names => format!("Fields {} are not countable.", names.join(", ")),
+            };
+            return Err(JsonApiError::bad_parameter(
+                crate::query::WITH_COUNT,
+                detail,
+            ));
+        }
         Ok((
             Self {
                 request,
                 base_url,
                 fields: parameters.fields.clone(),
                 visibility: Arc::default(),
+                counts: parameters.with_count.clone(),
             },
             tree,
         ))
