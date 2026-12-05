@@ -290,16 +290,32 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
 
     fn is_many(&self) -> bool;
 
-    /// The resource linkage of a model that holds the relation, without the related resources
-    /// the request's scope hides, or `None` when it isn't loaded.
-    fn linkage(&self, model: &M, context: &Context) -> Option<Value>;
+    /// The resource linkage of a model that holds the relation `name`, without the related
+    /// resources the request's scope hides: `null` for a to-one relation whose resource the scope
+    /// hid as it loaded, `None` when it isn't loaded.
+    fn linkage(&self, model: &M, name: &str, context: &Context) -> Option<Value>;
 
-    /// Load the relation into every model, with one query, under the related type's scope for
-    /// the request: a to-many relation loads only what the scope keeps, and a to-one relation
-    /// records in `context` the resources the scope hides, with one more query.
+    /// Load the relation `name` into every model under the related type's scope for the
+    /// request. A to-many relation loads only what the scope keeps, with one query. A to-one
+    /// relation, which can't be loaded scoped when it can't be empty, loads and then checks its
+    /// resources against the scope with one more query, unless the scope adds no clause; a
+    /// model whose resource the scope hides is left without the relation, and `context` records
+    /// it so its linkage reads `null`.
     fn load<'a>(
         &'a self,
         models: &'a mut [M],
+        name: &'a str,
+        request: &'a Request,
+        context: &'a Context,
+    ) -> BoxFuture<'a, laravel::Result<()>>;
+
+    /// Check the related resources some model already holds, loaded by the application rather
+    /// than by an include, against the related type's scope, and record in `context` those it
+    /// hides, so linkage leaves them out. One query per connection, none when nothing is loaded
+    /// or the scope adds no clause.
+    fn check_loaded<'a>(
+        &'a self,
+        models: &'a [M],
         request: &'a Request,
         context: &'a Context,
     ) -> BoxFuture<'a, laravel::Result<()>>;
@@ -337,7 +353,8 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     /// The ids among `ids` that name no related resource: an id that isn't a valid key of the
     /// related model, or whose row doesn't exist or, with a `scope` request, is outside the
     /// related type's [`Resource::scope`]. The rows are looked up on the connection the
-    /// relation of `parent` queries. One query.
+    /// relation of `parent` queries (for a create, the one a new `M`'s relation would). One
+    /// query per thousand ids.
     fn missing<'a>(
         &'a self,
         ids: Vec<String>,
@@ -398,19 +415,23 @@ struct Definition<F, M, R> {
 }
 
 impl<F, M, R: Resource> Definition<F, M, R> {
+    /// The related models a parent holds, or `None` when the relation isn't loaded.
+    fn loaded_of<'a>(&self, parent: &'a M) -> Option<Vec<&'a R>> {
+        match &self.loaded {
+            Loaded::One(read) => read(parent).map(|related| related.into_iter().collect()),
+            Loaded::Many(read) => read(parent).map(|related| related.iter().collect()),
+        }
+    }
+
     /// The related models a parent holds, without those the request's scope hides, or `None`
     /// when the relation isn't loaded.
     fn related_of<'a>(&self, parent: &'a M, context: &Context) -> Option<Vec<&'a R>> {
-        let visible =
-            |related: &&R| !context.is_hidden(R::TYPE, &key_of(*related).to_string());
-        match &self.loaded {
-            Loaded::One(read) => {
-                read(parent).map(|related| related.into_iter().filter(visible).collect())
-            }
-            Loaded::Many(read) => {
-                read(parent).map(|related| related.iter().filter(visible).collect())
-            }
-        }
+        self.loaded_of(parent).map(|related| {
+            related
+                .into_iter()
+                .filter(|model| !context.is_hidden(R::TYPE, &identity(*model)))
+                .collect()
+        })
     }
 }
 
@@ -418,30 +439,79 @@ impl<F, M, R: Resource> Definition<F, M, R> {
 /// a database's limit on bound parameters.
 const CHUNK: usize = 1000;
 
-/// Record in `context` the loaded to-one resources that `R::scope` hides for the request: the
-/// framework fills a to-one relation that can't be empty with its row or fails, so the scope is
-/// checked after the load rather than in it.
-async fn hide_scoped_out<R: Resource>(
-    related: Vec<&R>,
+/// A loaded model's connection and id: an id names one row only on one connection.
+pub(crate) fn identity<R: Resource>(model: &R) -> (Option<String>, String) {
+    (
+        connection_of(model).map(str::to_owned),
+        key_of(model).to_string(),
+    )
+}
+
+/// The query of the resources of `R` that the request's scope keeps, on `connection` (`None`: the
+/// one `R` names, else the default one), and whether the scope added a clause that can leave a
+/// row out. The caller picks the connection: where a row was read from, or where a relation will
+/// load. This and [`found_ids`] are the one place that checks resources against the scope by key.
+fn scoped_query<R: Resource>(
     request: &Request,
-    context: &Context,
-) -> laravel::Result<()> {
-    let mut keys: BTreeMap<String, R::Key> = BTreeMap::new();
-    for model in related {
-        let key = key_of(model);
-        keys.entry(key.to_string()).or_insert_with(|| key.clone());
-    }
-    let values: Vec<R::Key> = keys.values().cloned().collect();
-    let mut visible = HashSet::new();
-    for chunk in values.chunks(CHUNK) {
-        let found = R::scope(request, crate::schema::base_query::<R>())?
+    connection: Option<&str>,
+) -> laravel::Result<(Builder<R>, bool)> {
+    let base = query_on::<R>(connection);
+    // `Builder`'s `Debug` prints the connection and the select (columns, clauses and bindings),
+    // not the relations it loads: the same output means the scope can leave no row out.
+    let unscoped = format!("{base:?}");
+    let scoped = R::scope(request, base)?;
+    let narrows = format!("{scoped:?}") != unscoped;
+    Ok((scoped, narrows))
+}
+
+/// The ids among `keys` that `query` finds, CHUNK keys per query.
+async fn found_ids<R: Resource>(
+    query: &Builder<R>,
+    keys: &[R::Key],
+) -> laravel::Result<HashSet<String>> {
+    let mut found = HashSet::new();
+    for chunk in keys.chunks(CHUNK) {
+        let models = query
+            .clone()
             .filter(R::META.key.is_in(chunk.to_vec()))
             .get()
             .await?;
-        visible.extend(found.iter().map(|model| key_of(model).to_string()));
+        found.extend(models.iter().map(|model| key_of(model).to_string()));
     }
-    context.hide(R::TYPE, keys.into_keys().filter(|id| !visible.contains(id)));
-    Ok(())
+    Ok(found)
+}
+
+/// The identities of the loaded models among `related` that `R::scope` hides for the request,
+/// checked on the connection each was read from, even when the application loaded it from
+/// another connection than the one `R` names.
+async fn hidden_ids<R: Resource>(
+    related: &[&R],
+    request: &Request,
+) -> laravel::Result<HashSet<(Option<String>, String)>> {
+    let mut groups: BTreeMap<Option<String>, BTreeMap<String, R::Key>> = BTreeMap::new();
+    for model in related {
+        let key = key_of(*model);
+        groups
+            .entry(connection_of(*model).map(str::to_owned))
+            .or_default()
+            .entry(key.to_string())
+            .or_insert_with(|| key.clone());
+    }
+    let mut hidden = HashSet::new();
+    for (connection, keys) in groups {
+        let (query, narrows) = scoped_query::<R>(request, connection.as_deref())?;
+        if !narrows {
+            continue;
+        }
+        let values: Vec<R::Key> = keys.values().cloned().collect();
+        let found = found_ids(&query, &values).await?;
+        hidden.extend(
+            keys.into_keys()
+                .filter(|id| !found.contains(id))
+                .map(|id| (connection.clone(), id)),
+        );
+    }
+    Ok(hidden)
 }
 
 impl<F, M, R> AnyRelationship<M> for Definition<F, M, R>
@@ -458,9 +528,12 @@ where
         matches!(self.loaded, Loaded::Many(_))
     }
 
-    fn linkage(&self, model: &M, context: &Context) -> Option<Value> {
+    fn linkage(&self, model: &M, name: &str, context: &Context) -> Option<Value> {
         let identify = |related: &R| identifier(R::TYPE, &key_of(related).to_string());
         let Some(related) = self.related_of(model, context) else {
+            if context.is_withheld(M::TYPE, &identity(model), name) {
+                return Some(Value::Null);
+            }
             return self.writer.as_ref()?.linkage(model);
         };
         Some(if self.is_many() {
@@ -473,6 +546,7 @@ where
     fn load<'a>(
         &'a self,
         models: &'a mut [M],
+        name: &'a str,
         request: &'a Request,
         context: &'a Context,
     ) -> BoxFuture<'a, laravel::Result<()>> {
@@ -500,11 +574,55 @@ where
                     models.load(scoped).await
                 }
                 Loaded::One(read) => {
+                    if !scoped_query::<R>(request, None)?.1 {
+                        return models.load(self.relation).await;
+                    }
+                    // Loaded unscoped, since a relation that can't be empty fails a load that
+                    // finds no row; a model whose resource the scope hides gets its copy from
+                    // before the load back, so nothing that reads the model sees that resource.
+                    let before = models.to_vec();
                     models.load(self.relation).await?;
-                    let related = models.iter().filter_map(|model| read(model).flatten());
-                    hide_scoped_out::<R>(related.collect(), request, context).await
+                    let related: Vec<&R> = models
+                        .iter()
+                        .filter_map(|model| read(model).flatten())
+                        .collect();
+                    let hidden = hidden_ids::<R>(&related, request).await?;
+                    if hidden.is_empty() {
+                        return Ok(());
+                    }
+                    for (model, original) in models.iter_mut().zip(before) {
+                        if read(model)
+                            .flatten()
+                            .is_some_and(|related| hidden.contains(&identity(related)))
+                        {
+                            *model = original;
+                            context.withhold(M::TYPE, identity(model), name);
+                        }
+                    }
+                    // A copy from before the load may hold the resource the application loaded.
+                    context.hide(R::TYPE, hidden);
+                    Ok(())
                 }
             }
+        })
+    }
+
+    fn check_loaded<'a>(
+        &'a self,
+        models: &'a [M],
+        request: &'a Request,
+        context: &'a Context,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async move {
+            let related: Vec<&R> = models
+                .iter()
+                .filter_map(|model| self.loaded_of(model))
+                .flatten()
+                .collect();
+            if !related.is_empty() {
+                context.hide(R::TYPE, hidden_ids::<R>(&related, request).await?);
+            }
+            Ok(())
         })
     }
 
@@ -596,18 +714,15 @@ where
             let found: HashSet<String> = if keys.is_empty() {
                 HashSet::new()
             } else {
-                let query = query_on::<R>(related_connection::<M, R>(parent));
+                // Existence is checked even when the scope adds no clause, where the relation will
+                // load: `R`'s own connection, else the parent's (the framework's rule for a related
+                // query).
+                let connection = related_connection::<M, R>(parent);
                 let query = match scope {
-                    Some(request) => R::scope(request, query)?,
-                    None => query,
+                    Some(request) => scoped_query::<R>(request, connection)?.0,
+                    None => query_on::<R>(connection),
                 };
-                query
-                    .filter(R::META.key.is_in(keys))
-                    .get()
-                    .await?
-                    .iter()
-                    .map(|model| key_of(model).to_string())
-                    .collect()
+                found_ids(&query, &keys).await?
             };
             Ok(ids
                 .into_iter()

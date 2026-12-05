@@ -5,9 +5,11 @@ use crate::query::IncludeTree;
 use crate::schema::{Context, Resource, schema};
 use laravel::http::Request;
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// Load the relationships the first level of `tree` names into every model, each constrained by
-/// its related type's [`Resource::scope`] for the request.
+/// its related type's [`Resource::scope`] for the request, and check against their scope the
+/// other relationships the models already hold, loaded by the application.
 pub(crate) async fn load<M: Resource>(
     models: &mut [M],
     tree: &IncludeTree,
@@ -15,9 +17,19 @@ pub(crate) async fn load<M: Resource>(
     context: &Context,
 ) -> laravel::Result<()> {
     let schema = schema::<M>();
-    for (name, _) in tree.children() {
-        if let Some(relationship) = schema.relationship_named(name) {
-            relationship.inner.load(models, request, context).await?;
+    let named: HashSet<&str> = tree.children().map(|(name, _)| name).collect();
+    for relationship in &schema.relationships {
+        let name = relationship.name.as_str();
+        if named.contains(name) {
+            relationship
+                .inner
+                .load(models, name, request, context)
+                .await?;
+        } else if context.wants(M::TYPE, name) {
+            relationship
+                .inner
+                .check_loaded(models, request, context)
+                .await?;
         }
     }
     Ok(())

@@ -68,9 +68,16 @@ pub trait Resource: Model + Serialize {
     /// tenant. Leaves the query unchanged by default.
     ///
     /// A to-many relationship loads only the related resources the scope keeps. A to-one
-    /// relationship loads its resource and then checks it against the scope, so a
-    /// `BelongsTo<User>` that can't be empty still loads; a resource the scope hides reads as
-    /// empty linkage (`null`) and is left out of `included`.
+    /// relationship loads its resource and then checks it against the scope, on the connection
+    /// the resource was read from, with one more query unless the scope adds no clause, so a
+    /// `BelongsTo<User>` that can't be empty still loads; a model whose resource the scope hides
+    /// is left without the relation, so a computed attribute can't read it, its linkage reads
+    /// `null` and the resource is left out of `included`. A relationship the application loads
+    /// itself, such as through `.with(..)` here, is checked the same way for its linkage, but
+    /// the model keeps what was loaded: a computed attribute that reads it sees it.
+    ///
+    /// A create or an update writes the resource and builds its response in one transaction on
+    /// the resource's connection, so a scope that fails an include rolls the write back.
     ///
     /// # Errors
     ///
@@ -446,7 +453,10 @@ impl<M: Resource> Schema<M> {
                     }),
                 );
             }
-            if let Some(data) = relationship.inner.linkage(model, context) {
+            if let Some(data) = relationship
+                .inner
+                .linkage(model, &relationship.name, context)
+            {
                 member.insert("data".to_owned(), data);
             }
             if !member.is_empty() {
@@ -475,30 +485,56 @@ pub(crate) struct Context {
     /// The server's URL, such as `http://localhost/api/v1`, or `None` when links are off.
     pub(crate) base_url: Option<String>,
     pub(crate) fields: HashMap<String, HashSet<String>>,
-    /// The ids, by type, of the loaded related resources that `Resource::scope` hides for the
-    /// request. A scope depends on the request and the type alone, so an id hidden through one
-    /// relationship is hidden through every other.
-    hidden: Arc<Mutex<HashMap<&'static str, HashSet<String>>>>,
+    visibility: Arc<Mutex<Visibility>>,
 }
 
+/// What `Resource::scope` hid among the related resources of one response.
+#[derive(Debug, Default)]
+struct Visibility {
+    /// The related resources the scope hides, by type and identity (connection and id). A scope
+    /// depends on the request and the type alone, so a resource hidden through one relationship
+    /// is hidden through every other.
+    hidden: HashSet<(&'static str, Identity)>,
+    /// The models, by type, identity and relationship name, left without a to-one relation
+    /// whose resource the scope hid as it loaded: their linkage reads `null`.
+    withheld: HashSet<(&'static str, Identity, String)>,
+}
+
+/// A model's connection (`None`: the default one) and id.
+type Identity = (Option<String>, String);
+
 impl Context {
-    /// Record related resources of `kind` that the request's scope hides.
-    pub(crate) fn hide(&self, kind: &'static str, ids: impl IntoIterator<Item = String>) {
-        self.hidden
+    fn visibility(&self) -> std::sync::MutexGuard<'_, Visibility> {
+        self.visibility
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(kind)
-            .or_default()
-            .extend(ids);
     }
 
-    /// Whether the request's scope hides the resource of `kind` with `id`.
-    pub(crate) fn is_hidden(&self, kind: &str, id: &str) -> bool {
-        self.hidden
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(kind)
-            .is_some_and(|ids| ids.contains(id))
+    /// Record related resources of `kind` that the request's scope hides.
+    pub(crate) fn hide(&self, kind: &'static str, identities: impl IntoIterator<Item = Identity>) {
+        self.visibility()
+            .hidden
+            .extend(identities.into_iter().map(|identity| (kind, identity)));
+    }
+
+    /// Whether the request's scope hides the resource of `kind` with `identity`.
+    pub(crate) fn is_hidden(&self, kind: &'static str, identity: &Identity) -> bool {
+        self.visibility().hidden.contains(&(kind, identity.clone()))
+    }
+
+    /// Record that the model of `kind` with `identity` was left without its to-one relation
+    /// `name`, whose resource the request's scope hides.
+    pub(crate) fn withhold(&self, kind: &'static str, identity: Identity, name: &str) {
+        self.visibility()
+            .withheld
+            .insert((kind, identity, name.to_owned()));
+    }
+
+    /// Whether the model of `kind` with `identity` was left without its to-one relation `name`.
+    pub(crate) fn is_withheld(&self, kind: &'static str, identity: &Identity, name: &str) -> bool {
+        self.visibility()
+            .withheld
+            .contains(&(kind, identity.clone(), name.to_owned()))
     }
 
     pub(crate) fn wants(&self, kind: &str, field: &str) -> bool {
@@ -539,7 +575,7 @@ impl Context {
             Self {
                 base_url,
                 fields: parameters.fields.clone(),
-                hidden: Arc::default(),
+                visibility: Arc::default(),
             },
             tree,
         ))
@@ -785,11 +821,12 @@ pub(crate) fn connection_of<M: Model>(model: &M) -> Option<&str> {
 }
 
 /// The connection the queries of `R` related to `parent` run on: the one `R` declares, else the
-/// one `parent` was read from, as the framework moves a relation's query.
+/// one `parent` was read from, as the framework moves a relation's query. Without a parent (a
+/// resource about to be created), the one a new `M` is written to.
 pub(crate) fn related_connection<M: Model, R: Model>(parent: Option<&M>) -> Option<&str> {
     R::META
         .connection
-        .or_else(|| parent.and_then(connection_of))
+        .or_else(|| parent.map_or(M::META.connection, connection_of))
 }
 
 /// [`base_query`] on the connection `name`, or on the model's own when `None`.

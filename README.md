@@ -274,10 +274,16 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   relationship route loads, so an include never shows a row the scope hides (another tenant's),
   and a write that links one answers `404`, as for a resource that doesn't exist.
   A to-many relationship loads only what the scope keeps; a to-one relationship is loaded and
-  then checked against the scope with one more query, so a `BelongsTo<Post>` that can't be empty
-  still loads, and a hidden post reads as `null` linkage and is left out of `included`. The scope
-  belongs to the related type: a per-relationship `relatableQuery` on the parent schema has no
-  equivalent yet.
+  then checked against the scope, on the connection the post came from, with one more query
+  (none when the scope adds no clause), so a `BelongsTo<Post>` that can't be empty still loads.
+  The model is then left without a hidden post, so a computed attribute can't read it; its
+  linkage reads `null` and it is left out of `included`. Relationships the application loads
+  itself (a scope's `.with(..)`, a write callback) are checked too, for their linkage only. The
+  scope belongs to the related type: a per-relationship `relatableQuery` on the parent schema has
+  no equivalent yet.
+- **Writes are atomic**: a create or an update writes the resource and builds its response in
+  one transaction on the resource's connection, as upstream's model hydrator does, so a failure
+  after the write (a scope refusing an include) rolls it back.
 - **Links** are on by default; `Server::links(false)` turns every `links` member off (the
   `Location` header of a `201` is still sent), like `jsonapi.links` in the PHP fork.
 

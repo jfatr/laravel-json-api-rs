@@ -8,7 +8,8 @@ use crate::query::IncludeTree;
 use crate::query::QueryParameters;
 use crate::relationship::{BoxFuture, Mode, Relationship};
 use crate::schema::{
-    Action, Context, Naming, Resource, Schema, base_query, key_of, parse_key, schema,
+    Action, Context, Naming, Resource, Schema, base_query, connection_of, key_of, parse_key,
+    schema,
 };
 use laravel::axum::extract::Request as HttpRequest;
 use laravel::http::{IntoResponse, Request, Response, StatusCode, header};
@@ -627,7 +628,7 @@ async fn show_related<M: Resource>(
     authorize(M::authorize(Action::ShowRelated(&model, name), request)).await?;
     relationship
         .inner
-        .load(std::slice::from_mut(&mut model), request, &context)
+        .load(std::slice::from_mut(&mut model), name, request, &context)
         .await?;
     let (data, included) = relationship
         .inner
@@ -687,10 +688,13 @@ fn require_media_type(request: &Request) -> Result<(), JsonApiError> {
 
 /// Check the request document's `data` member: a resource object of type `M`, whose id is
 /// `id` for an update and absent for a create, and whose relationship members hold identifiers
-/// of the related type that name existing resources the related type's scope keeps.
+/// of the related type that name existing resources the related type's scope keeps, looked up
+/// where the relations of `parent`, the resource an update writes, query (for a create, where
+/// those of a new `M` will).
 async fn check_document<M: Resource>(
     request: &Request,
     id: Option<&str>,
+    parent: Option<&M>,
 ) -> Result<(), JsonApiError> {
     let document = request_document(request)?;
     let data = document
@@ -761,7 +765,7 @@ async fn check_document<M: Resource>(
         }
     }
     if let Some(Value::Object(relationships)) = data.get("relationships") {
-        check_relationships::<M>(relationships, request).await?;
+        check_relationships::<M>(relationships, request, parent).await?;
     }
     Ok(())
 }
@@ -770,10 +774,12 @@ async fn check_document<M: Resource>(
 /// `RelationshipsValidator` does), and its `data` holds resource identifiers (one or null for a
 /// to-one relationship, a list for a to-many one) of the related type, which name existing
 /// resources that the related type's [`Resource::scope`] keeps for the request: a resource the
-/// scope hides, such as another tenant's, does not exist for it.
+/// scope hides, such as another tenant's, does not exist for it. They are looked up where the
+/// relations of `parent` query.
 async fn check_relationships<M: Resource>(
     relationships: &Map<String, Value>,
     request: &Request,
+    parent: Option<&M>,
 ) -> Result<(), JsonApiError> {
     let schema = schema::<M>();
     for (name, member) in relationships {
@@ -795,7 +801,7 @@ async fn check_relationships<M: Resource>(
             data,
             &format!("/data/relationships/{name}/data"),
             request,
-            None,
+            parent,
             true,
         )
         .await?;
@@ -1017,17 +1023,21 @@ where
     let (context, tree) =
         Context::for_request::<M>(&single_parameters(&request)?, server.base_url(&request, 1))?;
     authorize(M::authorize(Action::Store, &request)).await?;
-    check_document::<M>(&request, None).await?;
+    let connection = M::META.connection;
+    check_document::<M>(&request, None, None).await?;
     flatten_input::<M>(&mut request);
     let input = validate::<M, I>(&request).await?;
-    let model = create(input).await.map_err(write_error::<M>)?;
-    let location = format!(
-        "{}/{}/{}",
-        Server::url(&request, 1),
-        M::TYPE,
-        key_of(&model)
-    );
-    let document = single(model, &request, &context, &tree).await?;
+    let (location, document) = in_transaction(connection, async {
+        let model = create(input).await.map_err(write_error::<M>)?;
+        let location = format!(
+            "{}/{}/{}",
+            Server::url(&request, 1),
+            M::TYPE,
+            key_of(&model)
+        );
+        Ok((location, single(model, &request, &context, &tree).await?))
+    })
+    .await?;
     Ok(
         JsonApiResponse::with_status(StatusCode::CREATED, Value::Object(document))
             .location(location),
@@ -1048,12 +1058,45 @@ where
         Context::for_request::<M>(&single_parameters(&request)?, server.base_url(&request, 2))?;
     let model = find::<M>(id, &request).await?;
     authorize(M::authorize(Action::Update(&model), &request)).await?;
-    check_document::<M>(&request, Some(id)).await?;
+    let connection = connection_of(&model).map(str::to_owned);
+    check_document::<M>(&request, Some(id), Some(&model)).await?;
     flatten_input::<M>(&mut request);
     let input = validate::<M, I>(&request).await?;
-    let model = update(model, input).await.map_err(write_error::<M>)?;
-    let document = single(model, &request, &context, &tree).await?;
+    let document = in_transaction(connection.as_deref(), async {
+        let model = update(model, input).await.map_err(write_error::<M>)?;
+        single(model, &request, &context, &tree).await
+    })
+    .await?;
     Ok(JsonApiResponse::ok(Value::Object(document)))
+}
+
+/// Run `write`, the write of a resource and the response document that follows it, in one
+/// transaction on `connection`, where the resource is written (`None`: the default one), as
+/// upstream's model hydrator does: JSON:API 1.0 asks a request to succeed or fail as a whole,
+/// so a failure after the write, such as a related type's scope refusing an include, rolls the
+/// write back. Every query this task runs on that connection joins the transaction.
+async fn in_transaction<T>(
+    connection: Option<&str>,
+    write: impl Future<Output = Result<T, JsonApiError>>,
+) -> Result<T, JsonApiError> {
+    let handle = self::connection(connection)?;
+    // The framework rolls back on an error of its own type: keep the JSON:API error aside and
+    // return it, with its status and source, once the transaction is rolled back.
+    let mut failure = None;
+    let result = handle
+        .transaction(async |_| match write.await {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                failure = Some(error);
+                Err(laravel::Error::msg("the write was rolled back"))
+            }
+        })
+        .await;
+    match (result, failure) {
+        (_, Some(error)) => Err(error),
+        (Ok(value), None) => Ok(value),
+        (Err(error), None) => Err(error.into()),
+    }
 }
 
 async fn destroy<M: Resource>(
@@ -1080,14 +1123,14 @@ async fn relationship_document<M: Resource>(
 ) -> laravel::Result<Map<String, Value>> {
     relationship
         .inner
-        .load(std::slice::from_mut(&mut model), request, context)
+        .load(std::slice::from_mut(&mut model), &relationship.name, request, context)
         .await?;
     let mut document = Map::new();
     document.insert(
         "data".to_owned(),
         relationship
             .inner
-            .linkage(&model, context)
+            .linkage(&model, &relationship.name, context)
             .unwrap_or(Value::Null),
     );
     if let Some(base) = server.base_url(request, 4) {
