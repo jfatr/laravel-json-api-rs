@@ -556,7 +556,10 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// Change the path segment that the custom actions registered after it live under,
     /// `-actions` by default (`/posts/-actions/search`), as `->actions($prefix, ..)` does in
     /// laravel-json-api. An empty prefix puts them right below the resource (`/posts/search`),
-    /// where an action with an id shadows a relationship of the same name.
+    /// where an action takes its path for every method, since a path matches before its
+    /// method: an action with an id shadows a relationship of the same name, and a type action
+    /// the resource whose id spells its uri, which answers `405` to the action's other methods.
+    /// The default prefix avoids both.
     #[must_use]
     pub fn actions_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.actions_prefix = prefix.into().trim_matches('/').to_owned();
@@ -570,14 +573,20 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// The route negotiates the content type, reads the body and checks the query parameter
     /// names as the built-in routes do, and every error is a JSON:API error document. The
     /// handler authorizes the request itself and answers with a [`JsonApiResponse`], such as
-    /// [`JsonApiResponse::collection`]. A handler that writes and answers with
+    /// [`JsonApiResponse::collection`]. It runs its own queries, too: to keep the type's
+    /// [`Resource::scope`] (a tenant's rows), it starts them from
+    /// `M::scope(request.request(), M::query())?`, as [`action_with_id`](Self::action_with_id)
+    /// does for the model it receives. A handler that writes and answers with
     /// [`JsonApiResponse::resource`] or [`JsonApiResponse::collection`] calls
     /// [`ActionRequest::validate_query`] for that type first: those encoders check `include` and
     /// `fields` only when they encode, after the write. [`JsonApiResponse::meta`] reads neither.
     ///
     /// ```ignore
     /// server.resource::<Post>().action(Method::GET, "published", |request: ActionRequest| async move {
-    ///     let posts = Post::query().filter(Post::published.eq(true)).get().await?;
+    ///     let posts = Post::scope(request.request(), Post::query())?
+    ///         .filter(Post::published.eq(true))
+    ///         .get()
+    ///         .await?;
     ///     JsonApiResponse::collection(&request, posts).await
     /// });
     /// ```
@@ -614,14 +623,25 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// [`JsonApiResponse::collection`] calls [`ActionRequest::validate_query`] for that type
     /// before writing; one that answers with [`JsonApiResponse::meta`] has nothing to check.
     ///
+    /// The route runs the handler in no transaction, unlike the built-in writes. A handler whose
+    /// answer can still fail after it writes, such as when a related type's [`Resource::scope`]
+    /// refuses an include, writes and encodes inside the framework's transaction on the
+    /// connection the model lives on (`laravel::db::transaction` for the default one): the
+    /// [`JsonApiError`] it returns there comes back with its status as the write rolls back.
+    ///
     /// ```ignore
     /// server.resource::<Post>().action_with_id(Method::POST, "publish", |request: ActionRequest, mut post: Post| async move {
     ///     if !Post::authorize(Action::Update(&post), request.request()).await? {
     ///         return Err(JsonApiError::forbidden());
     ///     }
     ///     request.validate_query::<Post>()?;
-    ///     update!(post { published: true }).await?;
-    ///     JsonApiResponse::resource(&request, post).await
+    ///     // A failed encoding rolls the write back and answers with its own status.
+    ///     let response = laravel::db::transaction(async |_| {
+    ///         update!(post { published: true }).await?;
+    ///         Ok(JsonApiResponse::resource(&request, post).await?)
+    ///     })
+    ///     .await?;
+    ///     Ok(response)
     /// });
     /// ```
     #[allow(clippy::return_self_not_must_use)]

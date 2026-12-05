@@ -213,9 +213,18 @@ impl JsonApiError {
 
 impl From<laravel::Error> for JsonApiError {
     /// Convert with the error's own status. A `5xx` is reported, as the framework reports the
-    /// failures it renders itself.
+    /// failures it renders itself. A `JsonApiError` the framework error carries, such as one a
+    /// custom action's `?` turned into the framework's error inside `laravel::db::transaction`,
+    /// comes back as it was, with its status and `source`, unless the framework error was given
+    /// another status (`Error::new(503, ..)`), which it keeps. laravel-rust doesn't publish
+    /// whether a status was given, so `Error::new(500, ..)` reads as the `500` that `?` leaves.
     fn from(error: laravel::Error) -> Self {
         let status = error.status();
+        if let Some(inner) = error.downcast_ref::<Self>()
+            && (status == StatusCode::INTERNAL_SERVER_ERROR || status == inner.status)
+        {
+            return inner.clone();
+        }
         let converted = Self::from_error(&error, status);
         if status.is_server_error() {
             laravel::report(error);

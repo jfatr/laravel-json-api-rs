@@ -82,6 +82,12 @@ impl Resource for Post {
         // never from a header or anything else the client sends.
         Ok(match action {
             Action::Store => request.authenticated().await?,
+            // A post's author and comments are fixed by how they were created (`StorePost` pins
+            // the author to the logged-in user; a comment belongs to the post it was written on):
+            // nobody hands a post to another user or takes a comment from someone else's post.
+            Action::UpdateRelationship(_, "author" | "comments")
+            | Action::AttachRelationship(_, "comments")
+            | Action::DetachRelationship(_, "comments") => false,
             Action::Update(post)
             | Action::Destroy(post)
             | Action::UpdateRelationship(post, _)
@@ -148,9 +154,15 @@ async fn publish(request: ActionRequest, mut post: Post) -> Result<JsonApiRespon
     }
     // Check `include` and `fields` before writing: the encoder checks them only after.
     request.validate_query::<Post>()?;
-    update!(post { published: true }).await?;
-    // Encoded as `show` encodes it: links, `include`, `fields` and per-resource meta.
-    Ok(JsonApiResponse::resource(&request, post).await?.with_meta(Map::from_iter([("published".to_owned(), json!(true))])))
+    // Written and encoded in one transaction: a failed encoding (a related type's scope refusing
+    // an include) rolls the write back and answers with its own status.
+    let response = laravel::db::transaction(async |_| {
+        update!(post { published: true }).await?;
+        // Encoded as `show` encodes it: links, `include`, `fields` and per-resource meta.
+        Ok(JsonApiResponse::resource(&request, post).await?)
+    })
+    .await?;
+    Ok(response.with_meta(Map::from_iter([("published".to_owned(), json!(true))])))
 }
 
 pub fn routes(route: &mut Router) {
@@ -162,8 +174,9 @@ pub fn routes(route: &mut Router) {
             .destroy()
             .update_relationships()
             .action_with_id(Method::POST, "publish", publish)
-            .action(Method::GET, "count", |_: ActionRequest| async move {
-                let total = Post::query().count().await?;
+            .action(Method::GET, "count", |request: ActionRequest| async move {
+                // An action runs its own queries: starting from `Resource::scope` keeps its rows.
+                let total = Post::scope(request.request(), Post::query())?.count().await?;
                 Ok(JsonApiResponse::meta(Map::from_iter([("total".to_owned(), json!(total))])))
             });
         // A write callback that also writes on another connection declares it, so a failure
@@ -371,17 +384,25 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   after them.
 - **Custom actions** (`action`, `action_with_id`) live under `-actions`, the prefix
   laravel-json-api's documentation registers them with (`->actions('-actions', ..)`);
-  `actions_prefix("")` puts the actions registered after it right below the resource. They
+  `actions_prefix("")` puts the actions registered after it right below the resource, where an
+  action takes its path for every method: an action with an id shadows a relationship of the same
+  name, and a type action the resource whose id spells its uri (`405` for its other methods). They
   negotiate the content type, read the body and check query parameter names as the built-in
   routes do, and their errors are JSON:API documents. The handler gets an `ActionRequest`
   (the framework's request, the query parameters and the server URL) and authorizes it itself,
-  as an upstream controller action does. `JsonApiResponse::resource` and `::collection`
+  as an upstream controller action does. It runs its own queries too, so it starts them from
+  `Resource::scope` (`Post::scope(request.request(), Post::query())?`) to keep the type's
+  constraints; `action_with_id` finds its model through the scope. `JsonApiResponse::resource` and `::collection`
   (upstream's `DataResponse`) encode the answer with the request's `include` and `fields`,
   each resource once (a model passed twice keeps its first position);
   `::meta` (`MetaResponse`) carries top-level meta only; `.with_meta(..)` and `.with_links(..)`
   add top-level members. A handler that writes and answers with `resource` or `collection` calls
   `ActionRequest::validate_query::<R>()` for that type first, so a bad `include` is a `400`
-  before anything is saved, as the built-in writes do; a meta-only answer has nothing to check.
+  before anything is saved; a meta-only answer has nothing to check. Unlike the built-in writes,
+  an action runs in no transaction: a handler whose answer can still fail after it writes (a
+  related type's `Resource::scope` refusing an include) writes and encodes inside the framework's
+  transaction on the connection the model lives on (`laravel::db::transaction` for the default
+  one), and the `JsonApiError` it returns there keeps its status as the write rolls back.
 - **Links** are on by default; `Server::links(false)` turns every `links` member off, those a custom action adds with `.with_links(..)` included (the
   `Location` header of a `201` is still sent), like `jsonapi.links` in the PHP fork.
 
@@ -396,7 +417,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Page pagination with meta and links | ✓ | ✓ |
 | Cursor pagination | ✓ | ✓ (`CursorPagination`; cursors are encrypted and bound to the sort order, a foreign one is a `400`) |
 | Authorizers per action, including related/relationship reads | ✓ | ✓ (`Resource::authorize`) |
-| `indexQuery` / `relatableQuery` scoping | ✓ | ✓ `Resource::scope` applies to every lookup of the type, included and related resources too; no per-relationship hook |
+| `indexQuery` / `relatableQuery` scoping | ✓ | ✓ `Resource::scope` applies to every lookup of the type the library makes, included and related resources too (a custom action's own queries start from it themselves); no per-relationship hook |
 | Store / update / destroy with validation and `source.pointer` | ✓ | ✓ |
 | Relationship writes (`PATCH`/`POST`/`DELETE …/relationships/x`) | ✓ | ✓ (`update_relationships`; `belongs_to_many!`, or a declared `foreign_key` for `belongs_to`, with `owner_key` when the relation has one, and `has_many`, with `local_key` when the relation has one) |
 | Related identifiers in a request document checked for type (`422`) and existence (`404`) | ✓ | ✓ (existence under the related type's `Resource::scope`) |
