@@ -578,10 +578,18 @@ async fn index<M: Resource>(
     } else {
         &parameters.sort
     };
-    let cursor_paginated = matches!(schema.pagination, Some(Pagination::Cursor(_)));
+    // The cursor page the request asks for, if any: the sort checks below exist for
+    // `cursor_paginate` alone, so an index that pages by cursor only when asked skips them.
+    let cursor_request = match &schema.pagination {
+        Some(Pagination::Cursor(pagination)) => pagination.resolve(&parameters.page)?,
+        _ => None,
+    };
+    let cursor_paginated = cursor_request.is_some();
     // The column each sort fills in a row, by the name the row holds it under: `cursor_paginate`
     // refuses two orders a row holds under one name.
     let mut ordered: Vec<(&str, String)> = Vec::new();
+    // Whether a sort orders by the model's own key, which then needs no tie-breaker.
+    let mut key_sorted = false;
     for (index, field) in sorts.iter().enumerate() {
         let sort = schema
             .sorts
@@ -600,8 +608,27 @@ async fn index<M: Resource>(
                 format!("Sort parameter {} is repeated.", field.name),
             ));
         }
-        if let Some(column) = &sort.column {
-            let column = row_column::<M>(column);
+        if let Some(source) = &sort.column {
+            let own = own_column::<M>(source);
+            if own == Some(M::META.key.name()) {
+                key_sorted = true;
+            }
+            let column = row_column::<M>(source);
+            // The framework reads another table's column under an alias; one that names a column
+            // of the model shadows it in every row, so no ordering pages by it.
+            if cursor_paginated
+                && own.is_none()
+                && M::META.columns.iter().any(|model| model.name == column)
+            {
+                return Err(JsonApiError::bad_parameter(
+                    "sort",
+                    format!(
+                        "Sort parameter {} can't page by cursor: its column is read as {column}, a column of {}.",
+                        field.name,
+                        M::TYPE
+                    ),
+                ));
+            }
             if cursor_paginated
                 && let Some((other, _)) = ordered.iter().find(|(_, seen)| *seen == column)
             {
@@ -622,9 +649,6 @@ async fn index<M: Resource>(
         .map(|field| format!("{}{}", if field.descending { "-" } else { "" }, field.name))
         .collect::<Vec<_>>()
         .join(",");
-    let key_sorted = ordered
-        .iter()
-        .any(|(_, column)| column == M::META.key.name());
 
     let url = context
         .base_url
@@ -656,15 +680,20 @@ async fn index<M: Resource>(
                 (paginator.into_items(), Some((meta, links)))
             }
         },
-        Some(Pagination::Cursor(pagination)) => match pagination.resolve(&parameters.page)? {
+        Some(Pagination::Cursor(pagination)) => match cursor_request {
             None => (query.get().await?, None),
             Some(page) => {
                 let (models, meta, links) = cursor_page::<M>(
                     query,
                     pagination,
                     page,
-                    // A cursor belongs to one index (server and type) and one ordering.
-                    &format!("{}/{}:{order}", server.path, M::TYPE),
+                    // A cursor belongs to one index, by the host and path it's mounted at (an
+                    // outer route group's domain and prefix included), and one ordering.
+                    &format!(
+                        "{}{}:{order}",
+                        request.host().to_ascii_lowercase(),
+                        request.path().trim_end_matches('/')
+                    ),
                     key_sorted,
                     url.as_deref(),
                     request,
@@ -697,6 +726,16 @@ fn row_column<M: Resource>(column: &str) -> String {
             let table = table.rsplit('.').next().unwrap_or(table);
             format!("{table}_{name}")
         }
+    }
+}
+
+/// The name of `column` when it's a column of the model's own table: unqualified or qualified
+/// by the model's table.
+fn own_column<M: Resource>(column: &str) -> Option<&str> {
+    match column.rsplit_once('.') {
+        None => Some(column),
+        Some((table, name)) if table == M::META.table => Some(name),
+        Some(_) => None,
     }
 }
 
@@ -745,7 +784,8 @@ fn page_links(url: &str, request: &Request, number: u64, size: u64, last: u64) -
 /// One cursor page of the sorted index query: its resources, `meta.page`, and the `first`,
 /// `prev` and `next` links when the server writes links.
 ///
-/// `sorts` names the index and its requested sorts, such as `/api/v1/posts:viewCount`; with the
+/// `sorts` names the index by its mounted host and path and its requested sorts, such as
+/// `localhost/tenant/api/v1/posts:viewCount`; with the
 /// key this function appends, it is the ordering every cursor of the page is sealed for.
 async fn cursor_page<M: Resource>(
     mut query: Builder<M>,
