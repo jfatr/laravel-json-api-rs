@@ -1,6 +1,6 @@
 [package]
 name = "laravel-json-api"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -28,6 +28,10 @@ form_urlencoded = "1"
 sqlite = ["laravel/database-sqlite"]
 postgres = ["laravel/database-postgres"]
 mysql = ["laravel/database-mysql"]
+
+[package.metadata.docs.rs]
+# docs.rs builds with no features, which leaves laravel-rust without a database driver.
+features = ["sqlite"]
 
 [dev-dependencies]
 laravel = { package = "laravel-rust", version = "0.2", default-features = false, features = ["database-sqlite"] }

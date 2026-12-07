@@ -485,7 +485,12 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 
 ## Changelog
 
-### Unreleased (0.3.0)
+### 0.3.1
+
+- docs.rs builds the documentation with the `sqlite` feature, so laravel-rust has a database
+  driver to build with. No code change.
+
+### 0.3.0
 
 - Added `ResourceRoutes::stores_on` and `ResourceRoutes::writes_on`: the connections the write
   routes registered after them write on, each in a transaction around the write and its
