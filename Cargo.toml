@@ -1,6 +1,6 @@
 [package]
 name = "laravel-json-api"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -14,8 +14,8 @@ categories = ["web-programming::http-server"]
 name = "laravel_json_api"
 
 [dependencies]
-# Caret requirement on purpose: an exact pin (`=0.2.x`) can't be combined with apps on newer patches.
-laravel = { package = "laravel-rust", version = "0.2", default-features = false, features = ["database"] }
+# Caret requirement on purpose: an exact pin (`=0.3.x`) can't be combined with apps on newer patches.
+laravel = { package = "laravel-rust", version = "0.3", default-features = false, features = ["database"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.23"
@@ -34,7 +34,7 @@ mysql = ["laravel/database-mysql"]
 features = ["sqlite"]
 
 [dev-dependencies]
-laravel = { package = "laravel-rust", version = "0.2", default-features = false, features = ["database-sqlite"] }
+laravel = { package = "laravel-rust", version = "0.3", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 anyhow = "1"
 
