@@ -1603,7 +1603,7 @@ pub trait SyncRelation<R: Model>: Send + 'static {
     fn linked(&self) -> Builder<R>;
 }
 
-// `JoinItem` is hidden in laravel-rust 0.2, but it bounds every write of a `ManyToMany`, and no
+// `JoinItem` is hidden in laravel-rust 0.3, but it bounds every write of a `ManyToMany`, and no
 // public trait names a relation's join row generically (AGENTS.md, rule 8). It is named here
 // only.
 impl<P: Model, R: Model, J: laravel::model::JoinItem<R>> SyncRelation<R> for ManyToMany<P, R, J>

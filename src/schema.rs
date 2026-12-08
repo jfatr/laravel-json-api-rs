@@ -899,7 +899,7 @@ fn parse<T: DeserializeOwned>(text: &str) -> Option<T> {
         .or_else(|| serde_json::from_str(text).ok())
 }
 
-/// The value of `column` in `model`. `Column::get` is hidden in laravel-rust 0.2, but no public
+/// The value of `column` in `model`. `Column::get` is hidden in laravel-rust 0.3, but no public
 /// API reads a model's column generically, which the resource id, the related ids and a
 /// declared foreign key need (AGENTS.md, rule 8). Every column read of the crate goes through
 /// this helper.
@@ -914,7 +914,7 @@ pub(crate) fn key_of<M: Model>(model: &M) -> &M::Key {
 
 /// The connection `model` was read from, or the one its model declares when it doesn't know it
 /// (a model a cache deserialized), as the framework's own `__is` reads it; `None` for the default
-/// connection. `Model::__connection` is hidden in laravel-rust 0.2, but no public API tells which
+/// connection. `Model::__connection` is hidden in laravel-rust 0.3, but no public API tells which
 /// connection a found model came from, which a relationship write needs to check and write on
 /// the database the model and its relations live in (AGENTS.md, rule 8). It is called here only.
 pub(crate) fn connection_of<M: Model>(model: &M) -> Option<&str> {

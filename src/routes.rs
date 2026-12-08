@@ -14,7 +14,7 @@ use crate::schema::{
     query_on, schema,
 };
 use laravel::axum::extract::Request as HttpRequest;
-use laravel::db::{AnyRow, Builder, Decode, Expr, FromRow, col};
+use laravel::db::{Builder, Decode, Expr, FromRow, Row, col};
 use laravel::http::{IntoResponse, Method, Request, Response, StatusCode, header};
 use laravel::model::{CreateBuilder, Fill, Model, UpdateBuilder};
 use laravel::pagination::Paginator;
@@ -1081,7 +1081,7 @@ struct KeyCounts<M: Model> {
 }
 
 impl<M: Model<Key: Decode>> FromRow for KeyCounts<M> {
-    fn from_row(row: &AnyRow) -> laravel::Result<Self> {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
         // Read by position, never by name: the model's columns may have any name.
         let key = row.try_get(0)?;
         // The counts follow the key and the model's columns.
@@ -1929,7 +1929,7 @@ fn reads_on<M: Resource>(request: &Request, name: &str) -> laravel::Result<bool>
 /// requests never each hold one connection while they wait for the other's.
 fn ordered<'a>(
     names: impl IntoIterator<Item = Option<&'a str>>,
-) -> laravel::Result<Vec<laravel::db::AnyConnection>> {
+) -> laravel::Result<Vec<laravel::db::Connection>> {
     ordered_names(names, &laravel::db::manager().default_connection_name())
         .iter()
         .map(|name| laravel::db::connection(name))
@@ -1950,7 +1950,7 @@ fn ordered_names<'a>(
 
 /// Run `write` inside one transaction on each of `connections`, the first outermost.
 fn nest<'a, T: Send + 'a>(
-    connections: &'a [laravel::db::AnyConnection],
+    connections: &'a [laravel::db::Connection],
     write: BoxFuture<'a, laravel::Result<T>>,
 ) -> BoxFuture<'a, laravel::Result<T>> {
     Box::pin(async move {
