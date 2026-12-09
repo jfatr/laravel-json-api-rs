@@ -523,4 +523,12 @@ cargo test
 ```
 
 The integration tests in `tests/` boot a laravel-rust application on in-memory SQLite and drive
-it through the framework's test client.
+it through the framework's test client. The same tests run on PostgreSQL or MySQL when a server URL
+is set, with the driver's feature and one thread (every test refreshes the one server database):
+
+```sh
+POSTGRES_URL=postgres://postgres:postgres@localhost/json_api \
+    cargo test --features postgres -- --test-threads=1
+MYSQL_URL=mysql://root:root@localhost/json_api \
+    cargo test --features mysql -- --test-threads=1
+```

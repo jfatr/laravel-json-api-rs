@@ -30,15 +30,9 @@ impl Resource for Member {
     }
 }
 
+laravel::db::migrations!(fn migrations = "tests/kebab_case_skipped_columns_migrations");
+
 async fn seed() -> laravel::Result<()> {
-    laravel::db::default_connection()?
-        .schema()
-        .alter("users", |table| {
-            table.string("foo_bar").nullable();
-            table.string("_name").nullable();
-            table.string("name_").nullable();
-        })
-        .await?;
     create!(Member {
         name: "Ann",
         email: "ann@example.com",
@@ -53,11 +47,11 @@ async fn seed() -> laravel::Result<()> {
 fn members_app() -> Application {
     Application::configure()
         .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
-        .with_migrations(common::migrations())
+        .with_env("DB_CONNECTION", common::connection())
+        .with_env("DATABASE_URL", common::url())
+        .with_migrations(migrations())
         .refresh_database()
-        .seed(seed)
+        .seed(common::fresh(seed))
         .with_routing(|routing, _| {
             routing.routes(|route| {
                 Server::new("/api/v1").routes(route, |server| {

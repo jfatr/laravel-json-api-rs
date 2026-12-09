@@ -111,8 +111,8 @@ async fn articles(name: &str, owner: i64) -> laravel::Result<()> {
 fn app_with_two_connections() -> Application {
     Application::configure()
         .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", common::connection())
+        .with_env("DATABASE_URL", common::url())
         .with_config(|config, _| {
             for name in ["a", "b"] {
                 let mut connection = ConnectionConfig::new("sqlite::memory:");
@@ -122,11 +122,11 @@ fn app_with_two_connections() -> Application {
         })
         .with_migrations(migrations())
         .refresh_database()
-        .seed(|| async {
+        .seed(common::fresh(|| async {
             seed().await?;
             articles("a", 1).await?;
             articles("b", 2).await
-        })
+        }))
         .with_routing(|routing, _| {
             routing.routes(|route| {
                 Server::new("/api/v1").routes(route, |server| {

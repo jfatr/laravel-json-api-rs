@@ -132,8 +132,8 @@ async fn other_database() -> laravel::Result<()> {
 fn app() -> Application {
     Application::configure()
         .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", common::connection())
+        .with_env("DATABASE_URL", common::url())
         .with_config(|config, _| {
             // One pooled connection keeps the in-memory database alive between queries.
             let mut connection = ConnectionConfig::new("sqlite::memory:");
@@ -142,10 +142,10 @@ fn app() -> Application {
         })
         .with_migrations(migrations())
         .refresh_database()
-        .seed(|| async {
+        .seed(common::fresh(|| async {
             seed().await?;
             other_database().await
-        })
+        }))
         .with_providers(|providers| {
             providers.add(laravel_json_api::service_provider());
         })

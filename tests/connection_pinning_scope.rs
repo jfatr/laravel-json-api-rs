@@ -6,7 +6,7 @@
 #![allow(missing_docs)]
 
 mod common;
-use common::{migrations, seed};
+use common::seed;
 use laravel::Application;
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
@@ -57,15 +57,10 @@ impl Resource for Note {
     }
 }
 
-/// The table `articles` on the connection `name`, when it has none, with article `id`.
+db::migrations!(fn migrations = "tests/connection_pinning_scope_migrations");
+
+/// Article `id` on the connection `name`, whose table `articles` exists.
 async fn article(name: &str, id: i64) -> laravel::Result<()> {
-    db::connection(name)?
-        .schema()
-        .create("articles", |table| {
-            table.id();
-            table.string("title");
-        })
-        .await?;
     db::table("articles")
         .connection(name)
         .insert(db::values! { id: id, title: "Rust" })
@@ -76,8 +71,8 @@ async fn article(name: &str, id: i64) -> laravel::Result<()> {
 fn app() -> Application {
     Application::configure()
         .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", common::connection())
+        .with_env("DATABASE_URL", common::url())
         .with_config(|config, _| {
             let mut connection = ConnectionConfig::new("sqlite::memory:");
             connection.max_connections = 1;
@@ -85,11 +80,19 @@ fn app() -> Application {
         })
         .with_migrations(migrations())
         .refresh_database()
-        .seed(|| async {
+        .seed(common::fresh(|| async {
             seed().await?;
             // Article 2 exists on the default connection alone, article 1 on `b` alone.
             let default = db::manager().default_connection_name();
             article(&default, 2).await?;
+            // The migrations create `articles` on the default connection alone.
+            db::connection("b")?
+                .schema()
+                .create("articles", |table| {
+                    table.id();
+                    table.string("title");
+                })
+                .await?;
             article("b", 1).await?;
             db::connection("b")?
                 .schema()
@@ -104,7 +107,7 @@ fn app() -> Application {
                 .insert(db::values! { id: 1, article_id: 1, body: "Nice" })
                 .await?;
             Ok(())
-        })
+        }))
         .with_routing(|routing, _| {
             routing.routes(|route| {
                 Server::new("/api/v1").routes(route, |server| {
