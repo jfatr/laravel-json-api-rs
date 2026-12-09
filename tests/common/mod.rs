@@ -235,12 +235,12 @@ where
 {
     Application::configure()
         .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", connection())
+        .with_env("DATABASE_URL", url())
         .with_config(configure)
         .with_migrations(migrations)
         .refresh_database()
-        .seed(seed)
+        .seed(fresh(seed))
         .with_providers(|providers| {
             providers.add(laravel_json_api::service_provider());
         })
@@ -275,6 +275,94 @@ pub async fn seed() -> laravel::Result<()> {
             body
         })
         .await?;
+    }
+    Ok(())
+}
+
+/// The `DB_CONNECTION` the tests run on: `pgsql` when `POSTGRES_URL` is set, else `mysql` when
+/// `MYSQL_URL` is set, else `sqlite`. A server run needs the driver's feature and
+/// `--test-threads=1`, because every test refreshes the one server database.
+pub fn connection() -> &'static str {
+    if std::env::var("POSTGRES_URL").is_ok() {
+        "pgsql"
+    } else if std::env::var("MYSQL_URL").is_ok() {
+        "mysql"
+    } else {
+        "sqlite"
+    }
+}
+
+/// The `DATABASE_URL` of [`connection`]: the server's URL, or in-memory SQLite.
+pub fn url() -> String {
+    std::env::var("POSTGRES_URL")
+        .or_else(|_| std::env::var("MYSQL_URL"))
+        .unwrap_or_else(|_| "sqlite::memory:".to_owned())
+}
+
+/// The driver of the default connection.
+pub fn driver() -> db::Driver {
+    db::default_connection().unwrap().driver()
+}
+
+/// `seed`, after restarting the default connection's auto-increments at 1. On PostgreSQL and MySQL
+/// the test database outlives each test, and its auto-increments keep counting through the
+/// rollbacks, so the ids a seed generates would drift from the ids the tests name.
+pub fn fresh<S, F>(
+    seed: S,
+) -> impl FnOnce() -> std::pin::Pin<Box<dyn Future<Output = laravel::Result<()>> + Send>> + Send + 'static
+where
+    S: FnOnce() -> F + Send + 'static,
+    F: Future<Output = laravel::Result<()>> + Send + 'static,
+{
+    move || {
+        Box::pin(async move {
+            restart_ids().await?;
+            seed().await
+        })
+    }
+}
+
+/// Restart the auto-increments of the default connection's tables at 1. A sequence ignores the
+/// test's transaction; MySQL's `alter table` would commit it, so it runs on another connection,
+/// where the tables are empty. That connection waits for the tables the test's transaction has
+/// read, so it alters only the tables with an auto-increment column, other than `migrations`:
+/// laravel-rust reads its own tables in the test's transaction before the seed runs.
+async fn restart_ids() -> laravel::Result<()> {
+    let connection = db::default_connection()?;
+    match connection.driver() {
+        db::Driver::Postgres => {
+            connection
+                .query(
+                    "select setval(c.oid, 1, false) from pg_class c \
+                     where c.relkind = 'S' and c.relnamespace = current_schema()::regnamespace",
+                )
+                .select()
+                .await?;
+        }
+        db::Driver::MySql | db::Driver::MariaDb => {
+            let outside = connection.outside_transaction();
+            let tables: Vec<String> = outside
+                .query(
+                    "select distinct table_name as name from information_schema.columns \
+                     where table_schema = database() and extra like '%auto_increment%' \
+                     and table_name <> 'migrations'",
+                )
+                .select()
+                .await?
+                .iter()
+                .map(|row| row.try_get("name"))
+                .collect::<laravel::Result<_>>()?;
+            for table in tables {
+                outside
+                    .query(db::AssertSqlSafe(format!(
+                        "alter table `{}` auto_increment = 1",
+                        table.replace('`', "``")
+                    )))
+                    .statement()
+                    .await?;
+            }
+        }
+        db::Driver::Sqlite => {}
     }
     Ok(())
 }

@@ -16,8 +16,8 @@ async fn unauthenticated() -> laravel::Result<String> {
 fn unauthenticated_app() -> Application {
     Application::configure()
         .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", common::connection())
+        .with_env("DATABASE_URL", common::url())
         .with_migrations(common::migrations())
         .with_providers(|providers| {
             providers.add(laravel_json_api::service_provider());

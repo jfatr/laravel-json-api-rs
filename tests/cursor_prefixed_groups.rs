@@ -80,11 +80,11 @@ async fn seed() -> laravel::Result<()> {
 fn app() -> Application {
     Application::configure()
         .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", common::connection())
+        .with_env("DATABASE_URL", common::url())
         .with_migrations(common::migrations())
         .refresh_database()
-        .seed(seed)
+        .seed(common::fresh(seed))
         .with_routing(|routing, _| {
             routing.routes(|route| {
                 route.prefix("/legacy").group(|route| {

@@ -58,8 +58,8 @@ pub struct FillArticle {
 fn app() -> Application {
     Application::configure()
         .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", common::connection())
+        .with_env("DATABASE_URL", common::url())
         .with_config(|config, _| {
             let mut connection = ConnectionConfig::new("sqlite::memory:");
             connection.max_connections = 1;
@@ -67,7 +67,7 @@ fn app() -> Application {
         })
         .with_migrations(migrations())
         .refresh_database()
-        .seed(|| async {
+        .seed(common::fresh(|| async {
             seed().await?;
             db::connection("secondary")?
                 .schema()
@@ -80,7 +80,7 @@ fn app() -> Application {
                     table.boolean("published");
                 })
                 .await
-        })
+        }))
         .with_routing(|routing, _| {
             routing.routes(|route| {
                 Server::new("/api/v1").routes(route, |server| {

@@ -13,11 +13,11 @@ use serde_json::{Map, Value};
 fn app_without_links() -> Application {
     Application::configure()
         .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", common::connection())
+        .with_env("DATABASE_URL", common::url())
         .with_migrations(migrations())
         .refresh_database()
-        .seed(seed)
+        .seed(common::fresh(seed))
         .with_routing(|routing, _| {
             routing.routes(|route| {
                 Server::new("/api/v1").links(false).routes(route, |server| {

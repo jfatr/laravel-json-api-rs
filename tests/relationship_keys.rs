@@ -228,17 +228,30 @@ async fn a_replace_keeps_rows_the_relation_cannot_hold_with_their_owner() {
 
 #[tokio::test]
 async fn a_replace_is_checked_against_the_stored_local_key() {
+    // MySQL can't run this trigger: one can't update its own table, and `CREATE TRIGGER` commits
+    // the test's transaction, after which the application's transactions fail.
+    if common::connection() == "mysql" {
+        return;
+    }
     // Giving badge 2 to member 1 (code 2) renumbers member 1 to code 4, and its badges with it.
     let app = common::application_with(
         migrations(),
         || async {
             seed().await?;
-            db::default_connection()?
-                .query(
+            let connection = db::default_connection()?;
+            let statements: &[&'static str] = if connection.driver() == db::Driver::Postgres {
+                &[
+                    "CREATE FUNCTION renumber() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN UPDATE members SET code = 4 WHERE code = 2; UPDATE badges SET member_code = 4 WHERE member_code = 2; RETURN NULL; END'",
+                    "CREATE TRIGGER renumber AFTER UPDATE OF member_code ON badges FOR EACH ROW WHEN (NEW.id = 2 AND NEW.member_code = 2) EXECUTE FUNCTION renumber()",
+                ]
+            } else {
+                &[
                     "CREATE TRIGGER renumber AFTER UPDATE OF member_code ON badges WHEN NEW.id = 2 AND NEW.member_code = 2 BEGIN UPDATE members SET code = 4 WHERE code = 2; UPDATE badges SET member_code = 4 WHERE member_code = 2; END",
-                )
-                .statement()
-                .await?;
+                ]
+            };
+            for &statement in statements {
+                connection.query(statement).statement().await?;
+            }
             Ok(())
         },
         |route: &mut laravel::routing::Router| {

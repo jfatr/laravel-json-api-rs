@@ -125,8 +125,8 @@ async fn update_and_record(mut article: Article, input: StoreArticle) -> laravel
 fn app(routes: fn(ResourceRoutes<'_, Article>)) -> Application {
     Application::configure()
         .for_testing("./")
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", common::connection())
+        .with_env("DATABASE_URL", common::url())
         .with_config(|config, _| {
             let mut connection = ConnectionConfig::new("sqlite::memory:");
             connection.max_connections = 1;
@@ -134,7 +134,7 @@ fn app(routes: fn(ResourceRoutes<'_, Article>)) -> Application {
         })
         .with_migrations(migrations())
         .refresh_database()
-        .seed(|| async {
+        .seed(common::fresh(|| async {
             seed().await?;
             db::connection("secondary")?
                 .schema()
@@ -157,7 +157,7 @@ fn app(routes: fn(ResourceRoutes<'_, Article>)) -> Application {
                 })
                 .await?;
             Ok(())
-        })
+        }))
         .with_routing(move |routing, _| {
             routing.routes(move |route| {
                 Server::new("/api/v1").routes(route, move |server| {

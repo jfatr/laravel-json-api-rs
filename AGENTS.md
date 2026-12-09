@@ -40,7 +40,8 @@ framework itself. Review every change against these rules.
 ## Tests and docs
 
 14. A bug fix comes with a regression test. Integration tests run a real laravel-rust application on in-memory
-    SQLite through the framework's test client (`tests/common`).
+    SQLite through the framework's test client (`tests/common`); the same tests run on PostgreSQL or MySQL when
+    `POSTGRES_URL` or `MYSQL_URL` is set (`common::connection`, with the driver's feature and `--test-threads=1`).
 15. A change to the public API updates the README example and the comparison table with the PHP package.
 16. `Cargo.lock` stays committed, including for this library, so CI and advisory checks are reproducible.
 17. `scripts/check` must pass: formatting, clippy with `-D warnings`, tests, doctests and docs with `-D warnings`.
