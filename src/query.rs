@@ -104,7 +104,7 @@ impl QueryParameters {
             let text = value.as_str().ok_or_else(|| {
                 JsonApiError::bad_parameter("include", "The include parameter must be a string.")
             })?;
-            let mut seen = HashSet::new();
+            let mut seen = relationship_index(text);
             for path in list_items(text) {
                 if path.split('.').any(str::is_empty) {
                     return Err(JsonApiError::bad_parameter(
@@ -112,9 +112,7 @@ impl QueryParameters {
                         format!("Include path {path} is not valid."),
                     ));
                 }
-                if seen.insert(path) {
-                    parameters.include.push(path.to_owned());
-                }
+                push_unique(&mut parameters.include, &mut seen, path);
             }
         }
 
@@ -168,11 +166,9 @@ impl QueryParameters {
             // relationship that validation rejects, as laravel-json-api's
             // `AllowedCountableFields` does; only a wholly empty value counts nothing.
             if !text.trim().is_empty() {
-                let mut seen = HashSet::new();
+                let mut seen = relationship_index(text);
                 for name in text.split(',').map(str::trim) {
-                    if seen.insert(name) {
-                        parameters.with_count.push(name.to_owned());
-                    }
+                    push_unique(&mut parameters.with_count, &mut seen, name);
                 }
             }
         }
@@ -201,6 +197,21 @@ impl QueryParameters {
     /// The include paths as a tree.
     pub fn include_tree(&self) -> IncludeTree {
         IncludeTree::from_paths(self.include.iter().map(String::as_str))
+    }
+}
+
+// For up to eight entries a short scan avoids allocating a hash table.
+fn relationship_index(text: &str) -> Option<HashSet<&str>> {
+    text.match_indices(',').nth(7).map(|_| HashSet::new())
+}
+
+fn push_unique<'a>(items: &mut Vec<String>, seen: &mut Option<HashSet<&'a str>>, item: &'a str) {
+    let fresh = match seen {
+        Some(index) => index.insert(item),
+        None => !items.iter().any(|known| known == item),
+    };
+    if fresh {
+        items.push(item.to_owned());
     }
 }
 
@@ -447,6 +458,18 @@ mod tests {
         assert_eq!(parameters.filter["x"]["y"], "z");
         assert_eq!(parameters.page["size"], "2");
         assert!(QueryParameters::from_query("include=b,b,a..c").is_err());
+    }
+
+    #[test]
+    fn long_lists_preserve_order_across_repetitions() {
+        let list = "i,b,c,d,e,f,g,h,a,i,b,a";
+        let parameters =
+            QueryParameters::from_query(&format!("include={list}&withCount={list}")).unwrap();
+        assert_eq!(
+            parameters.include,
+            ["i", "b", "c", "d", "e", "f", "g", "h", "a"]
+        );
+        assert_eq!(parameters.with_count, parameters.include);
     }
 
     #[test]
