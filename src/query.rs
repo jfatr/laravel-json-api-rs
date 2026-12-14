@@ -97,22 +97,23 @@ impl QueryParameters {
     /// only of a-z, which JSON:API 1.0 reserves (such as `limit`), or a name that isn't a legal
     /// member name (such as `_x`).
     pub fn from_query(query: &str) -> Result<Self, JsonApiError> {
-        let tree = parse_brackets(query.trim_start_matches('?'))?;
+        let mut tree = parse_brackets(query.trim_start_matches('?'))?;
         let mut parameters = Self::default();
 
         if let Some(value) = tree.get("include") {
             let text = value.as_str().ok_or_else(|| {
                 JsonApiError::bad_parameter("include", "The include parameter must be a string.")
             })?;
-            for path in split_list(text) {
+            let mut seen = HashSet::new();
+            for path in list_items(text) {
                 if path.split('.').any(str::is_empty) {
                     return Err(JsonApiError::bad_parameter(
                         "include",
                         format!("Include path {path} is not valid."),
                     ));
                 }
-                if !parameters.include.contains(&path) {
-                    parameters.include.push(path);
+                if seen.insert(path) {
+                    parameters.include.push(path.to_owned());
                 }
             }
         }
@@ -133,7 +134,7 @@ impl QueryParameters {
                 })?;
                 parameters
                     .fields
-                    .insert(kind.clone(), split_list(text).into_iter().collect());
+                    .insert(kind.clone(), list_items(text).map(str::to_owned).collect());
             }
         }
 
@@ -141,10 +142,10 @@ impl QueryParameters {
             let text = value.as_str().ok_or_else(|| {
                 JsonApiError::bad_parameter("sort", "The sort parameter must be a string.")
             })?;
-            for field in split_list(text) {
+            for field in list_items(text) {
                 let (name, descending) = match field.strip_prefix('-') {
                     Some(name) => (name, true),
-                    None => (field.as_str(), false),
+                    None => (field, false),
                 };
                 if name.is_empty() {
                     return Err(JsonApiError::bad_parameter(
@@ -167,8 +168,9 @@ impl QueryParameters {
             // relationship that validation rejects, as laravel-json-api's
             // `AllowedCountableFields` does; only a wholly empty value counts nothing.
             if !text.trim().is_empty() {
+                let mut seen = HashSet::new();
                 for name in text.split(',').map(str::trim) {
-                    if !parameters.with_count.iter().any(|known| known == name) {
+                    if seen.insert(name) {
                         parameters.with_count.push(name.to_owned());
                     }
                 }
@@ -179,9 +181,9 @@ impl QueryParameters {
             ("filter", &mut parameters.filter),
             ("page", &mut parameters.page),
         ] {
-            match tree.get(family) {
+            match tree.remove(family) {
                 None => {}
-                Some(Value::Object(members)) => target.clone_from(members),
+                Some(Value::Object(members)) => *target = members,
                 Some(_) => {
                     return Err(JsonApiError::bad_parameter(
                         family,
@@ -203,12 +205,14 @@ impl QueryParameters {
 }
 
 /// Split a comma-separated list, trimming each item and dropping empty ones.
-pub(crate) fn split_list(text: &str) -> Vec<String> {
+fn list_items(text: &str) -> impl Iterator<Item = &str> {
     text.split(',')
         .map(str::trim)
         .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect()
+}
+
+pub(crate) fn split_list(text: &str) -> Vec<String> {
+    list_items(text).map(str::to_owned).collect()
 }
 
 /// The query parameter families JSON:API 1.0 defines.
@@ -429,6 +433,20 @@ mod tests {
             let source = error.errors()[0].source.as_ref().unwrap();
             assert_eq!(source.parameter.as_deref(), Some(parameter), "{query}");
         }
+    }
+
+    #[test]
+    fn lists_keep_first_occurrences_and_distinct_empty_item_rules() {
+        let parameters = QueryParameters::from_query(
+            "include=b.c,,a,%20b.c,b&withCount=b,,a,%20b,,&sort=-b,a,-b&filter[x][y]=z&page[size]=2",
+        ).unwrap();
+        assert_eq!(parameters.include, ["b.c", "a", "b"]);
+        assert_eq!(parameters.with_count, ["b", "", "a"]);
+        assert_eq!(parameters.sort.len(), 3);
+        assert_eq!(parameters.sort[0], parameters.sort[2]);
+        assert_eq!(parameters.filter["x"]["y"], "z");
+        assert_eq!(parameters.page["size"], "2");
+        assert!(QueryParameters::from_query("include=b,b,a..c").is_err());
     }
 
     #[test]
