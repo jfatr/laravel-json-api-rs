@@ -485,6 +485,12 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 
 ## Changelog
 
+### 0.4.1
+
+- Parsing the query parameters allocates less: `include` and `withCount` drop repeated names
+  without rescanning the list (a hash set past eight names), and `filter` and `page` are moved
+  out of the parsed query instead of cloned. No behaviour change.
+
 ### 0.4.0
 
 - Requires laravel-rust 0.3: the public API takes and returns laravel-rust types (models, query
