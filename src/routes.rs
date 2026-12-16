@@ -557,11 +557,12 @@ impl<M: Resource> ResourceRoutes<'_, M> {
 impl<M: Resource> ResourceRoutes<'_, M> {
     /// Change the path segment that the custom actions registered after it live under,
     /// `-actions` by default (`/posts/-actions/search`), as `->actions($prefix, ..)` does in
-    /// laravel-json-api. An empty prefix puts them right below the resource (`/posts/search`),
-    /// where an action takes its path for every method, since a path matches before its
-    /// method: an action with an id shadows a relationship of the same name, and a type action
-    /// the resource whose id spells its uri, which answers `405` to the action's other methods.
-    /// The default prefix avoids both.
+    /// laravel-json-api. An empty prefix puts them right below the resource (`/posts/search`).
+    /// The router matches the method with the path, so an action there takes its path for its
+    /// own method only: a `POST` action with an id named like a relationship leaves `GET` to the
+    /// related resource route, and a type action whose uri spells an id leaves `GET` and `HEAD`
+    /// to that resource. A `GET` action still hides the route it spells: the default prefix
+    /// keeps actions apart from the resource and relationship paths.
     #[must_use]
     pub fn actions_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.actions_prefix = prefix.into().trim_matches('/').to_owned();

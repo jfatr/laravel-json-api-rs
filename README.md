@@ -10,12 +10,12 @@ writes and error objects with `source.pointer`.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.3", features = ["database-sqlite"] }
-laravel-json-api = "0.4"
+laravel = { package = "laravel-rust", version = "0.4", features = ["database-sqlite"] }
+laravel-json-api = "0.5"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.3. The dependency on laravel-rust is a caret
-requirement, so it combines with any 0.3.x application.
+Requires Rust 1.99 and laravel-rust 0.4. The dependency on laravel-rust is a caret
+requirement, so it combines with any 0.4.x application.
 
 ## Example
 
@@ -280,7 +280,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   with the order, even with `withCount` naming the same relationship. The models are then read by
   key through the same query, so its eager loads run; one that a concurrent write deleted or
   moved out of the query in between drops from the page. The page is read twice because
-  laravel-rust 0.3 can't add a column to a model query, nor run a model query's eager loads on
+  laravel-rust 0.4 can't add a column to a model query, nor run a model query's eager loads on
   rows another query read; with either, one statement could read the models and their counts.
   The statement orders by the count's alias (`json_api_count_<n>`, with more `_` if a column of
   the model starts with that), and the count is a subquery on the connection the index reads
@@ -431,9 +431,10 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   after them.
 - **Custom actions** (`action`, `action_with_id`) live under `-actions`, the prefix
   laravel-json-api's documentation registers them with (`->actions('-actions', ..)`);
-  `actions_prefix("")` puts the actions registered after it right below the resource, where an
-  action takes its path for every method: an action with an id shadows a relationship of the same
-  name, and a type action the resource whose id spells its uri (`405` for its other methods). They
+  `actions_prefix("")` puts the actions registered after it right below the resource. The router
+  matches the method with the path, so an action there takes its path for its own method only: a
+  `POST` action with an id named like a relationship leaves `GET` to the related resource route,
+  and a type action whose uri spells an id leaves `GET` and `HEAD` to that resource. They
   negotiate the content type, read the body and check query parameter names as the built-in
   routes do, and their errors are JSON:API documents. The handler gets an `ActionRequest`
   (the framework's request, the query parameters and the server URL) and authorizes it itself,
@@ -484,6 +485,17 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Multiple servers / versions | ✓ | ✓ (one `Server` per prefix) |
 
 ## Changelog
+
+### 0.5.0
+
+- Requires laravel-rust 0.4. Its router matches the method with the path, so with
+  `actions_prefix("")` an action takes its path for its own method only: a type action whose uri
+  spells an id no longer answers `405` to `GET /type/{id}`, which reaches the show route, and an
+  action with an id no longer hides the relationship route of the same name for the other
+  methods. `HEAD` reaches every `GET` route.
+- The relationships of a custom action's answer that mixes models from several connections load
+  and count through the framework, which now reads each model's relations on its own connection;
+  the crate's own per-connection grouping is gone. No behaviour change.
 
 ### 0.4.1
 
