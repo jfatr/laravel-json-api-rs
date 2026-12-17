@@ -8,7 +8,7 @@ use crate::negotiation;
 use crate::pagination::{CursorPagination, CursorRequest, Pagination, Total, open, seal};
 use crate::query::IncludeTree;
 use crate::query::QueryParameters;
-use crate::relationship::{BoxFuture, Mode, Relationship};
+use crate::relationship::{BoxFuture, Linked, Mode, Relationship};
 use crate::schema::{
     Action, Context, Naming, Resource, Schema, base_query, connection_of, key_of, parse_key,
     query_on, schema,
@@ -374,7 +374,9 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     ///
     /// `I` is usually a `#[laravel::input(fills = Model)]` struct. Its field names are the
     /// snake-case attribute names, and a relationship's field holds the related id, or the list
-    /// of ids of a to-many relationship.
+    /// of ids of a to-many relationship. A polymorphic relationship
+    /// ([`morph_to!`](crate::morph_to)) fills two fields, as its columns are named: `{name}_type`,
+    /// the morph name of the related model, and `{name}_id`.
     #[allow(clippy::return_self_not_must_use)]
     pub fn store<I>(self) -> Self
     where
@@ -499,7 +501,8 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// to-many relationship, as JSON:API 1.0 §Updating Relationships describes.
     ///
     /// Only relationships that declare how to write them can be changed: a `#[belongs_to]`
-    /// relationship with its foreign key (`to_one!(.., foreign_key = ..)`), a `#[has_many]` one
+    /// relationship with its foreign key (`to_one!(.., foreign_key = ..)`), a `#[morph_to]` one
+    /// (`morph_to!`), a `#[has_many]` one
     /// with the related model's foreign key (`to_many!(.., foreign_key = ..)`) and a
     /// `#[belongs_to_many]` one ([`belongs_to_many!`](crate::belongs_to_many)). Any other
     /// answers `403`, and so do `POST` and `DELETE` on a to-one relationship, and a `PATCH` of a
@@ -1603,10 +1606,11 @@ async fn check_relationships<M: Resource>(
 }
 
 /// Check the resource linkage `data` of `relationship`, found at `pointer`: one resource
-/// identifier or null for a to-one relationship, a list for a to-many one, of the related type
+/// identifier or null for a to-one relationship, a list for a to-many one, of a related type
 /// (`422`), each naming a resource the request can see (`404`), looked up where the relation of
 /// a resource on `parent_connection` queries. Unless `must_exist`, an id whose row doesn't exist at all is left out
-/// instead, and one the related scope hides is kept for the writer to judge. Returns their ids.
+/// instead, and one the related scope hides is kept for the writer to judge. Returns the
+/// resources it names.
 async fn check_linkage<M: Resource>(
     relationship: &Relationship<M>,
     data: &Value,
@@ -1614,7 +1618,7 @@ async fn check_linkage<M: Resource>(
     request: &Request,
     parent_connection: Option<&str>,
     must_exist: bool,
-) -> Result<Vec<String>, JsonApiError> {
+) -> Result<Vec<Linked>, JsonApiError> {
     let name = &relationship.name;
     let identifiers: Vec<(String, &Value)> = match (relationship.inner.is_many(), data) {
         (true, Value::Array(items)) => items
@@ -1637,8 +1641,8 @@ async fn check_linkage<M: Resource>(
             ));
         }
     };
-    let related_type = relationship.inner.related_type();
-    let mut ids = Vec::with_capacity(identifiers.len());
+    let related_types = relationship.related_types();
+    let mut linked: Vec<Linked> = Vec::with_capacity(identifiers.len());
     for (at, identifier) in &identifiers {
         let (Some(kind), Some(id)) = (
             identifier.get("type").and_then(Value::as_str),
@@ -1649,17 +1653,20 @@ async fn check_linkage<M: Resource>(
                 "A resource identifier must have string type and id members.",
             ));
         };
-        if kind != related_type {
+        let Some(kind) = related_types.iter().find(|related| **related == kind) else {
             return Err(JsonApiError::from_errors(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 [crate::ErrorObject::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("The {name} relationship accepts {related_type} resources."),
+                    format!(
+                        "The {name} relationship accepts {} resources.",
+                        related_types.join(", ")
+                    ),
                 )
                 .pointer(format!("{at}/type"))],
             ));
-        }
-        ids.push(id.to_owned());
+        };
+        linked.push((kind, id.to_owned()));
     }
     if !must_exist {
         // Removing a resource that is already gone succeeds (JSON:API 1.0 §Deleting from to-many).
@@ -1667,28 +1674,29 @@ async fn check_linkage<M: Resource>(
         // shows it or not, as the PHP package's detach does.
         let absent = relationship
             .inner
-            .missing(ids.clone(), None, parent_connection)
+            .missing(linked.clone(), None, parent_connection)
             .await?;
-        return Ok(ids.into_iter().filter(|id| !absent.contains(id)).collect());
+        return Ok(linked
+            .into_iter()
+            .filter(|link| !absent.contains(link))
+            .collect());
     }
     let missing = relationship
         .inner
-        .missing(ids.clone(), Some(request), parent_connection)
+        .missing(linked.clone(), Some(request), parent_connection)
         .await?;
-    if let Some(position) = ids.iter().position(|id| missing.contains(id)) {
+    if let Some(position) = linked.iter().position(|link| missing.contains(link)) {
+        let (kind, id) = &linked[position];
         return Err(JsonApiError::from_errors(
             StatusCode::NOT_FOUND,
             [crate::ErrorObject::new(
                 StatusCode::NOT_FOUND,
-                format!(
-                    "The related resource {related_type} {} does not exist.",
-                    ids[position]
-                ),
+                format!("The related resource {kind} {id} does not exist."),
             )
             .pointer(identifiers[position].0.clone())],
         ));
     }
-    Ok(ids)
+    Ok(linked)
 }
 
 /// Replace the request's input with the document's attributes and relationship ids alone, as
@@ -1705,7 +1713,10 @@ fn flatten_input<M: Resource>(request: &mut Request) {
         let relationship_inputs: Vec<String> = schema
             .relationships
             .iter()
-            .map(|relationship| schema.naming.input(&relationship.name))
+            .flat_map(|relationship| {
+                let field = schema.naming.input(&relationship.name);
+                relationship.inner.input_fields(&field)
+            })
             .collect();
         if let Some(Value::Object(attributes)) = data.get("attributes") {
             for (name, value) in attributes {
@@ -1726,17 +1737,10 @@ fn flatten_input<M: Resource>(request: &mut Request) {
                 let Some(relationship) = schema.relationship_named(name) else {
                     continue;
                 };
-                let id = |identifier: &Value| {
-                    let id = identifier.get("id").cloned().unwrap_or(Value::Null);
-                    relationship.inner.input_id(&id)
+                let Some(data) = member.get("data") else {
+                    continue;
                 };
-                let ids = match member.get("data") {
-                    Some(Value::Array(items)) => Value::Array(items.iter().map(id).collect()),
-                    Some(Value::Null) => Value::Null,
-                    Some(item) => id(item),
-                    None => continue,
-                };
-                input.insert(schema.naming.input(name), ids);
+                input.extend(relationship.inner.inputs(&schema.naming.input(name), data));
             }
         }
     });
@@ -1750,7 +1754,13 @@ fn pointer<M: Resource>(schema: &Schema<M>, field: &str) -> String {
         return "/data/id".to_owned();
     }
     if let Some(relationship) = schema.relationships.iter().find(|relationship| {
-        schema.naming.input(&relationship.name) == first || relationship.name == first
+        let field = schema.naming.input(&relationship.name);
+        relationship.name == first
+            || relationship
+                .inner
+                .input_fields(&field)
+                .iter()
+                .any(|field| field == first)
     }) {
         return format!("/data/relationships/{}", relationship.name);
     }
@@ -2078,7 +2088,7 @@ async fn write_relationship<M: Resource>(
     let data = document.get("data").ok_or_else(|| {
         JsonApiError::bad_document("", "The request document must have a data member.")
     })?;
-    let ids = check_linkage(
+    let linked = check_linkage(
         relationship,
         data,
         "/data",
@@ -2087,7 +2097,7 @@ async fn write_relationship<M: Resource>(
         mode != Mode::Detach,
     )
     .await?;
-    let requested: HashSet<String> = ids.iter().cloned().collect();
+    let requested: HashSet<Linked> = linked.iter().cloned().collect();
     let connections = relationship.inner.connections(&model);
     // The writer decides what the request may change and checks what it wrote; a refusal, before
     // or after writing, leaves the transaction as an error, so nothing it wrote is kept. A
@@ -2097,7 +2107,7 @@ async fn write_relationship<M: Resource>(
     let write = async || -> laravel::Result<Option<Map<String, Value>>> {
         if let Err(detail) = relationship
             .inner
-            .write(&mut model, request, mode, ids)
+            .write(&mut model, request, mode, linked)
             .await?
         {
             return Err(Refused(detail).into());
@@ -2108,7 +2118,7 @@ async fn write_relationship<M: Resource>(
         let stored = crate::relationship::stored(&model).await?;
         // JSON:API 1.0 §Responses: 204 when the relationship holds exactly what was requested,
         // even where the scope keeps part of it out of the answer.
-        if relationship.inner.stored_ids(stored.clone()).await? == requested {
+        if relationship.inner.stored_links(stored.clone()).await? == requested {
             return Ok(None);
         }
         relationship_document(server, relationship, stored, request, &context, false)

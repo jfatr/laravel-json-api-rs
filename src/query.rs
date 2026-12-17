@@ -51,6 +51,34 @@ impl IncludeTree {
         self.children.get(name)
     }
 
+    /// One tree for each path of this tree that no longer path extends, so each path can be checked
+    /// alone: a path through a polymorphic relationship needs only one of its types to accept it.
+    pub(crate) fn branches(&self) -> Vec<Self> {
+        let mut branches = Vec::new();
+        for (name, children) in &self.children {
+            let below = if children.is_empty() {
+                vec![Self::default()]
+            } else {
+                children.branches()
+            };
+            branches.extend(below.into_iter().map(|tree| Self {
+                children: BTreeMap::from([(name.clone(), tree)]),
+            }));
+        }
+        branches
+    }
+
+    /// The tree of the children that `keep` returns a tree for.
+    pub(crate) fn filter_map(&self, keep: impl Fn(&str, &Self) -> Option<Self>) -> Self {
+        Self {
+            children: self
+                .children
+                .iter()
+                .filter_map(|(name, tree)| Some((name.clone(), keep(name, tree)?)))
+                .collect(),
+        }
+    }
+
     /// Whether the tree includes nothing.
     pub fn is_empty(&self) -> bool {
         self.children.is_empty()

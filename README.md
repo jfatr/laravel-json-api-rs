@@ -252,6 +252,74 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 - **Relationships** wrap the model's relation methods. `to_one!` and `to_many!` read the relation
   field (`BelongsTo<T>`, `BelongsTo<Option<T>>`, `HasOne`, `HasMany`, `BelongsToMany`, …), so
   linkage is written for every relationship that is loaded and left out otherwise.
+- **Polymorphic relationships**: `morph_to!` exposes a `#[morph_to]` relation, whose related
+  resource has the type each row's type column names, like the PHP package's `MorphTo`. The
+  relation's `#[morph]` enum is the morph map: each variant's resource type is its model's
+  `Resource::TYPE`, and the name the type column stores is the model's morph name
+  (`#[model(morph = "..")]`, else the struct's name in snake case).
+
+  ```rust,ignore
+  #[morph]
+  pub enum Bankable {
+      Person(Person),
+      Manager(Manager),
+  }
+
+  #[model]
+  pub struct Bank {
+      pub id: i64,
+      pub iban: String,
+      pub bankable_type: Option<MorphType<Bankable>>,
+      pub bankable_id: Option<i64>,
+      #[morph_to]
+      pub bankable: MorphTo<Option<Bankable>>,
+  }
+
+  // In `Bank::schema()`; leaving a variant out of the list doesn't compile.
+  .relationship(morph_to!(
+      "bankable",
+      Bank::bankable,
+      type_column = Bank::bankable_type,
+      id_column = Bank::bankable_id,
+      Bankable { Person, Manager }
+  ))
+  ```
+
+  `include=bankable` loads each type with one query (plus the scope check below) and includes each
+  resource under its own type; without it the linkage is read from the two columns. An include
+  path below the relationship (`bankable.company`) is valid when one of the types accepts it, and
+  applies to the resources of those types only; so are `include`, `fields` and `withCount` on the
+  related resource route. A document that names a type the relationship doesn't list is a `422`.
+  A write's validated input receives two fields, named after the relationship as the columns are:
+  `bankable_type`, the morph name of the document's type, and `bankable_id` (both `null` for
+  `null`). No attribute can set them. laravel-rust doesn't validate a `MorphType` field, so the
+  input takes the name as text and a write callback (`store_with`, `update_with`) parses it:
+
+  ```rust,ignore
+  #[laravel::input(fills = Bank)]
+  #[validate(authenticated)]
+  pub struct StoreBank {
+      #[validate(required)]
+      pub iban: String,
+      #[fill(skip)]
+      pub bankable_type: Option<String>,
+      pub bankable_id: Option<i64>,
+  }
+
+  async fn store_bank(input: StoreBank) -> laravel::Result<Bank> {
+      let bankable_type = input.bankable_type.as_deref().and_then(MorphType::parse);
+      create!(Bank { bankable_type, ..input }).await
+  }
+  ```
+
+  With `update_relationships`, `PATCH …/relationships/bankable` sets both columns through the
+  model's update, or to `NULL` for `null` when they are `Option`s (`403` otherwise). No foreign key
+  keeps a polymorphic target from being deleted: declare the field `MorphTo<Option<Bankable>>`, so
+  a row whose target is gone loads as `null` instead of failing the response. A row whose type
+  column holds a name the enum doesn't list can't be read at all (laravel-rust fails the query).
+  The inverse `#[morph_one]` and `#[morph_many]` relations have one related type, so `to_one!` and
+  `to_many!` expose them, read-only. A to-many relationship that mixes types (the PHP package's
+  `MorphToMany`) has no equivalent yet.
 - **Countable relationships**: `.countable()` on a to-many relationship (it can't be counted by
   default, as upstream, and a to-one relationship never is) lets the implementation-specific `withCount` parameter name it, such as
   `?withCount=comments,tags` on the index, show, store, update and related resource routes. Each
@@ -479,7 +547,8 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Meta per resource (`JsonApiResource::meta`) | ✓ | ✓ (`Schema::meta`); per-resource `links` — |
 | Custom actions (`$actions->post('search')`, `->withId()->post('publish')`) | ✓ | ✓ (`action`, `action_with_id`, under `-actions`; a handler that writes and answers with `resource`/`collection` calls `ActionRequest::validate_query::<R>()` first) |
 | `DataResponse`, `MetaResponse`, `withMeta`, `withLinks` | ✓ | ✓ (`JsonApiResponse::resource`, `::collection`, `::meta`, `.with_meta`, `.with_links`) |
-| Polymorphic (`morph_to`) relationships | ✓ | — |
+| Polymorphic to-one relationships (`MorphTo`) | ✓ | ✓ (`morph_to!`; the types come from the `#[morph]` enum; a write's input receives `{name}_type` and `{name}_id`) |
+| Polymorphic to-many relationships that mix types (`MorphToMany`) | ✓ | — |
 | Content negotiation (`415` with media type parameters, `406` on `Accept`) | ✓ | ✓ |
 | Unknown reserved query parameters (`?limit=1`) answer `400` | — (ignored) | ✓ (JSON:API 1.0 MUST) |
 | Framework errors rendered as JSON:API (`ExceptionParser::renderer()`) | ✓ | ✓ (`service_provider()`, with `.accepts_all()`, `.accepts_json()` and `.accept(..)` for `acceptsAll()`, `acceptsJson()` and `accept()`) |
@@ -490,6 +559,15 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Multiple servers / versions | ✓ | ✓ (one `Server` per prefix) |
 
 ## Changelog
+
+### 0.5.1
+
+- Added `morph_to!`, `Relationship::morph_to` and `MorphTypes`: a polymorphic to-one relationship
+  through a `#[morph_to]` relation, whose related resource has the type each row's type column
+  names. It can be included, shown, filled on store and update, and replaced on its relationship
+  route.
+- Added `Relationship::related_types`, every type a relationship accepts. `related_type` returns
+  the first of them.
 
 ### 0.5.0
 

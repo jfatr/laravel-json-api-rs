@@ -35,6 +35,9 @@ pub type UnloadOne<M> = fn(&mut M);
 /// `|post| post.comments.count()`.
 pub type CountOf<M> = fn(&M) -> u64;
 
+/// A related resource that a request names or a row refers to: its type and id.
+pub(crate) type Linked = (&'static str, String);
+
 /// The meta member that holds a relationship's count, as in laravel-json-api.
 const COUNT_KEY: &str = "count";
 
@@ -74,7 +77,7 @@ impl<M> fmt::Debug for Relationship<M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Relationship")
             .field("name", &self.name)
-            .field("type", &self.inner.related_type())
+            .field("types", &self.inner.related_types())
             .field("many", &self.inner.is_many())
             .field("includable", &self.includable)
             .field("countable", &self.countable)
@@ -301,15 +304,23 @@ impl<M: Resource> Relationship<M> {
         F: Relation<M, Related = R> + IntoEager<M>,
         R: Resource,
     {
-        Self {
-            name: name.into(),
-            includable: true,
-            unload: None,
-            inner: Arc::new(Definition {
+        Self::from_inner(
+            name,
+            Arc::new(Definition {
                 relation,
                 loaded,
                 writer,
             }),
+        )
+    }
+
+    /// An includable relationship that can't be counted.
+    pub(crate) fn from_inner(name: impl Into<String>, inner: Arc<dyn AnyRelationship<M>>) -> Self {
+        Self {
+            name: name.into(),
+            includable: true,
+            unload: None,
+            inner,
             count: None,
             countable: false,
             count_in_relationship: None,
@@ -395,9 +406,16 @@ impl<M: Resource> Relationship<M> {
         &self.name
     }
 
-    /// The resource type of the related resources.
+    /// The resource type of the related resources: the first of [`related_types`](Self::related_types)
+    /// for a polymorphic relationship.
     pub fn related_type(&self) -> &'static str {
-        self.inner.related_type()
+        self.related_types().first().copied().unwrap_or_default()
+    }
+
+    /// Every resource type the related resources may have: one, or the listed ones for a
+    /// polymorphic relationship, as `inverseTypes()` returns in laravel-json-api.
+    pub fn related_types(&self) -> Vec<&'static str> {
+        self.inner.related_types()
     }
 
     /// Whether `withCount` may name this relationship: it is [`countable`](Self::countable),
@@ -446,7 +464,8 @@ impl<M: Resource> Relationship<M> {
 /// A relationship with its related type erased, so a schema can hold relationships to
 /// different types.
 pub(crate) trait AnyRelationship<M>: Send + Sync {
-    fn related_type(&self) -> &'static str;
+    /// The types the related resources may have: one, unless the relationship is polymorphic.
+    fn related_types(&self) -> Vec<&'static str>;
 
     fn is_many(&self) -> bool;
 
@@ -543,24 +562,35 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
         prefix: &str,
     ) -> Result<(), JsonApiError>;
 
+    /// The part of `tree`, the include paths below this relationship, that its related type
+    /// accepts ([`Schema::applicable`](crate::Schema)).
+    fn applicable(&self, tree: &IncludeTree) -> IncludeTree;
+
     fn describe(&self, types: &mut BTreeMap<&'static str, BTreeSet<String>>);
 
-    /// The ids among `ids` that name no related resource: an id that isn't a valid key of the
-    /// related model, or whose row doesn't exist or, with a `scope` request, is outside the
+    /// The resources among `linked`, each of a related type, that name no related resource: an id
+    /// that isn't a valid key of the related model, or whose row doesn't exist or, with a `scope` request, is outside the
     /// related type's [`Resource::scope`]. The rows are looked up on the connection the
     /// relation of a parent on `parent_connection` queries (for a create, the connection the
     /// resource will be created on). One query per thousand ids. With a `scope` request, an error the scope returns for the request
-    /// is returned even when `ids` is empty.
+    /// is returned even when `linked` is empty.
     fn missing<'a>(
         &'a self,
-        ids: Vec<String>,
+        linked: Vec<Linked>,
         scope: Option<&'a Request>,
         parent_connection: Option<&'a str>,
-    ) -> BoxFuture<'a, laravel::Result<Vec<String>>>;
+    ) -> BoxFuture<'a, laravel::Result<Vec<Linked>>>;
 
-    /// The input value of a related id from a request document: the related model's key, so
-    /// `"1"` reads as `1` for an integer key, or the id as sent when it isn't a valid key.
-    fn input_id(&self, id: &Value) -> Value;
+    /// The names of the validation input's fields that belong to this relationship, whose name
+    /// reads as `field`: no attribute of the document may set them.
+    fn input_fields(&self, field: &str) -> Vec<String> {
+        vec![field.to_owned()]
+    }
+
+    /// The validation input's fields that hold the resource linkage `data` of a request document,
+    /// which was checked. An id is the related model's key, so `"1"` reads as `1` for an integer
+    /// key, or the id as sent when it isn't a valid key.
+    fn inputs(&self, field: &str, data: &Value) -> Vec<(String, Value)>;
 
     /// Validate the request against the related type, for the related resource route.
     fn related_context<'r>(
@@ -573,7 +603,7 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
     /// Whether the relationship declares how to write it.
     fn writable(&self) -> bool;
 
-    /// Write the relationship of `parent` to the related resources named by `ids`, which exist
+    /// Write the relationship of `parent` to the related resources `linked`, which exist
     /// (and, to attach or replace, the request can see). `Ok(Err(detail))` refuses the write,
     /// before or after it changes rows: the caller runs it in a transaction and rolls it back.
     fn write<'a>(
@@ -581,16 +611,16 @@ pub(crate) trait AnyRelationship<M>: Send + Sync {
         parent: &'a mut M,
         request: &'a Request,
         mode: Mode,
-        ids: Vec<String>,
+        linked: Vec<Linked>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>>;
 
     /// The connections a write of `parent`'s relationship runs on, without repeats: the one
     /// `parent` was read from and the one its relation queries (`None` for the default one).
     fn connections(&self, parent: &M) -> Vec<Option<String>>;
 
-    /// The ids of every resource the relationship of `parent` holds, whatever the request's
-    /// scope shows: what a write stored, to tell whether it stored what it was asked for.
-    fn stored_ids(&self, parent: M) -> BoxFuture<'_, laravel::Result<HashSet<String>>>;
+    /// Every resource the relationship of `parent` holds, whatever the request's scope shows:
+    /// what a write stored, to tell whether it stored what it was asked for.
+    fn stored_links(&self, parent: M) -> BoxFuture<'_, laravel::Result<HashSet<Linked>>>;
 }
 
 /// How a relationship route writes the related resources it receives.
@@ -854,7 +884,15 @@ fn probe_scope<M: Model, R: Resource>(
     request: &Request,
     parent: Option<&M>,
 ) -> laravel::Result<()> {
-    scoped_query::<R>(request, related_connection::<M, R>(parent)).map(drop)
+    probe_scope_on::<R>(request, related_connection::<M, R>(parent))
+}
+
+/// [`probe_scope`] on the connection the relation queries.
+pub(crate) fn probe_scope_on<R: Resource>(
+    request: &Request,
+    connection: Option<&str>,
+) -> laravel::Result<()> {
+    scoped_query::<R>(request, connection).map(drop)
 }
 
 /// The ids among `keys` that `query` finds, CHUNK keys per query.
@@ -891,7 +929,7 @@ async fn hidden_ids<R: Resource>(
 /// The identities among `keys`, related rows by connection and key, that `R::scope` hides for
 /// the request: one query per connection, none where the scope adds no clause, and every key of a
 /// connection the scope moves away from.
-async fn hidden_keys<R: Resource>(
+pub(crate) async fn hidden_keys<R: Resource>(
     keys: impl IntoIterator<Item = (Option<String>, R::Key)>,
     request: &Request,
 ) -> laravel::Result<HashSet<(Option<String>, String)>> {
@@ -924,14 +962,72 @@ async fn hidden_keys<R: Resource>(
     Ok(hidden)
 }
 
+/// The resources of `R` among `linked` that [`AnyRelationship::missing`] reports.
+pub(crate) async fn missing_links<R: Resource>(
+    linked: Vec<Linked>,
+    scope: Option<&Request>,
+    parent_connection: Option<&str>,
+) -> laravel::Result<Vec<Linked>> {
+    let keys: Vec<R::Key> = linked
+        .iter()
+        .filter_map(|(_, id)| crate::schema::parse_key::<R>(id))
+        .collect();
+    // Existence is checked even when the scope adds no clause, where the relation will load: `R`'s
+    // own connection, else the parent's (the framework's rule for a related query, as
+    // `related_connection`).
+    let connection = R::META.connection.or(parent_connection);
+    let found: HashSet<String> = match scope {
+        // The scope runs even with no id, as `probe_scope` does: its answer to the request (an
+        // error) refuses a write that empties the relationship too.
+        Some(request) => match scoped_query::<R>(request, connection)? {
+            Scoped::Rows { query, .. } if !keys.is_empty() => found_ids(&query, &keys).await?,
+            _ => HashSet::new(),
+        },
+        None if keys.is_empty() => HashSet::new(),
+        None => found_ids(&query_on::<R>(connection), &keys).await?,
+    };
+    Ok(linked
+        .into_iter()
+        .filter(|(_, id)| {
+            crate::schema::parse_key::<R>(id).is_none_or(|key| !found.contains(&key.to_string()))
+        })
+        .collect())
+}
+
+/// The id of the resource identifier object `identifier` for the validation input: a key of type
+/// `K`, or the id as sent when it isn't a valid key.
+pub(crate) fn input_id<K: Serialize + DeserializeOwned>(identifier: &Value) -> Value {
+    let id = identifier.get("id").unwrap_or(&Value::Null);
+    id.as_str()
+        .and_then(crate::schema::parse::<K>)
+        .and_then(|key| serde_json::to_value(key).ok())
+        .unwrap_or_else(|| id.clone())
+}
+
+/// Add `related`, distinct resources, to `included`, and follow the include paths below them.
+pub(crate) async fn include_models<R: Resource>(
+    mut related: Vec<R>,
+    tree: &IncludeTree,
+    request: &Request,
+    context: &Context<'_>,
+    included: &mut Included,
+) -> laravel::Result<()> {
+    encoder::load(&mut related, tree, request, context).await?;
+    let schema = schema::<R>();
+    for model in &related {
+        included.add(schema.resource_object(model, context)?);
+    }
+    encoder::include(&related, tree, request, context, included).await
+}
+
 impl<F, M, R> AnyRelationship<M> for Definition<F, M, R>
 where
     F: Relation<M, Related = R> + IntoEager<M>,
     M: Resource,
     R: Resource,
 {
-    fn related_type(&self) -> &'static str {
-        R::TYPE
+    fn related_types(&self) -> Vec<&'static str> {
+        vec![R::TYPE]
     }
 
     fn is_many(&self) -> bool {
@@ -1201,12 +1297,7 @@ where
                     }
                 }
             }
-            encoder::load(&mut related, tree, request, context).await?;
-            let schema = schema::<R>();
-            for model in &related {
-                included.add(schema.resource_object(model, context)?);
-            }
-            encoder::include(&related, tree, request, context, included).await
+            include_models(related, tree, request, context, included).await
         })
     }
 
@@ -1243,6 +1334,10 @@ where
         schema::<R>().validate_include(tree, depth, prefix)
     }
 
+    fn applicable(&self, tree: &IncludeTree) -> IncludeTree {
+        schema::<R>().applicable(tree)
+    }
+
     fn describe(&self, types: &mut BTreeMap<&'static str, BTreeSet<String>>) {
         if !types.contains_key(R::TYPE) {
             schema::<R>().describe(types);
@@ -1260,46 +1355,21 @@ where
 
     fn missing<'a>(
         &'a self,
-        ids: Vec<String>,
+        linked: Vec<Linked>,
         scope: Option<&'a Request>,
         parent_connection: Option<&'a str>,
-    ) -> BoxFuture<'a, laravel::Result<Vec<String>>> {
-        Box::pin(async move {
-            let keys: Vec<R::Key> = ids
-                .iter()
-                .filter_map(|id| crate::schema::parse_key::<R>(id))
-                .collect();
-            // Existence is checked even when the scope adds no clause, where the relation will
-            // load: `R`'s own connection, else the parent's (the framework's rule for a related
-            // query, as `related_connection`).
-            let connection = R::META.connection.or(parent_connection);
-            let found: HashSet<String> = match scope {
-                // The scope runs even with no id, as `probe_scope` does: its answer to the request
-                // (an error) refuses a write that empties the relationship too.
-                Some(request) => match scoped_query::<R>(request, connection)? {
-                    Scoped::Rows { query, .. } if !keys.is_empty() => {
-                        found_ids(&query, &keys).await?
-                    }
-                    _ => HashSet::new(),
-                },
-                None if keys.is_empty() => HashSet::new(),
-                None => found_ids(&query_on::<R>(connection), &keys).await?,
-            };
-            Ok(ids
-                .into_iter()
-                .filter(|id| {
-                    crate::schema::parse_key::<R>(id)
-                        .is_none_or(|key| !found.contains(&key.to_string()))
-                })
-                .collect())
-        })
+    ) -> BoxFuture<'a, laravel::Result<Vec<Linked>>> {
+        Box::pin(missing_links::<R>(linked, scope, parent_connection))
     }
 
-    fn input_id(&self, id: &Value) -> Value {
-        id.as_str()
-            .and_then(crate::schema::parse_key::<R>)
-            .and_then(|key| serde_json::to_value(key).ok())
-            .unwrap_or_else(|| id.clone())
+    fn inputs(&self, field: &str, data: &Value) -> Vec<(String, Value)> {
+        let id = |identifier: &Value| input_id::<R::Key>(identifier);
+        let value = match data {
+            Value::Array(items) => Value::Array(items.iter().map(id).collect()),
+            Value::Null => Value::Null,
+            item => id(item),
+        };
+        vec![(field.to_owned(), value)]
     }
 
     fn writable(&self) -> bool {
@@ -1311,21 +1381,21 @@ where
         parent: &'a mut M,
         request: &'a Request,
         mode: Mode,
-        ids: Vec<String>,
+        linked: Vec<Linked>,
     ) -> BoxFuture<'a, laravel::Result<Result<(), String>>> {
         let Some(writer) = &self.writer else {
             return Box::pin(async { Ok(Err("The relationship cannot be modified.".to_owned())) });
         };
         let mut seen = HashSet::new();
-        let keys: Vec<R::Key> = ids
+        let keys: Vec<R::Key> = linked
             .iter()
-            .filter_map(|id| crate::schema::parse_key::<R>(id))
+            .filter_map(|(_, id)| crate::schema::parse_key::<R>(id))
             .filter(|key| seen.insert(key.clone()))
             .collect();
         writer.write(parent, request, mode, keys)
     }
 
-    fn stored_ids(&self, parent: M) -> BoxFuture<'_, laravel::Result<HashSet<String>>> {
+    fn stored_links(&self, parent: M) -> BoxFuture<'_, laravel::Result<HashSet<Linked>>> {
         Box::pin(async move {
             let mut models = [parent];
             models.as_mut_slice().load(self.relation).await?;
@@ -1333,7 +1403,7 @@ where
                 .loaded_of(&models[0])
                 .into_iter()
                 .flatten()
-                .map(|related| key_of(related).to_string())
+                .map(|related| (R::TYPE, key_of(related).to_string()))
                 .collect())
         })
     }
@@ -1371,7 +1441,7 @@ trait Writer<M: Model, R: Model>: Send + Sync {
 
 /// Convert a value into a column's type through their JSON form, so an `i64` key fills an
 /// `i64` or `Option<i64>` column. `None` for `NULL` when the column isn't an `Option`.
-fn column_value<K: Serialize, T: DeserializeOwned>(
+pub(crate) fn column_value<K: Serialize, T: DeserializeOwned>(
     value: Option<&K>,
 ) -> laravel::Result<Option<T>> {
     let json = match value {
@@ -1753,20 +1823,21 @@ where
     }
 }
 
-/// Converts what a to-one relation field holds into the related model, so `BelongsTo<User>` and
-/// `BelongsTo<Option<User>>` both read as an optional user.
+/// Converts what a to-one relation field holds into the related model, or the `#[morph]` enum of a
+/// `#[morph_to]` field, so `BelongsTo<User>` and `BelongsTo<Option<User>>` both read as an optional
+/// user.
 #[doc(hidden)]
 pub trait OneValue<R> {
     fn one(&self) -> Option<&R>;
 }
 
-impl<R: laravel::model::Model> OneValue<R> for R {
+impl<R> OneValue<R> for R {
     fn one(&self) -> Option<&R> {
         Some(self)
     }
 }
 
-impl<R: laravel::model::Model> OneValue<R> for Option<R> {
+impl<R> OneValue<R> for Option<R> {
     fn one(&self) -> Option<&R> {
         self.as_ref()
     }
