@@ -159,10 +159,14 @@ pub(crate) async fn compound<M: Resource>(
     models.retain(|_| first.next().unwrap_or(false));
     load(&mut models, tree, request, context).await?;
     let schema = schema::<M>();
-    // `Context::for_request` accepted only countable relationships of the schema.
+    // `Context` accepted only names that are countable relationships of the primary data's type,
+    // or of one of its types when a polymorphic relationship holds it: this one may not count it.
     let mut counted = Vec::with_capacity(context.counts.len());
     for name in &context.counts {
-        if let Some(relationship) = schema.relationship_named(name) {
+        if let Some(relationship) = schema
+            .relationship_named(name)
+            .filter(|relationship| relationship.is_countable())
+        {
             let counts = match known.iter().find(|(known, _)| *known == name) {
                 Some((_, counts)) => counts.clone(),
                 None => relationship.counts(&mut models, request).await?,

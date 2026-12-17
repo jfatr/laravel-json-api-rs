@@ -5,6 +5,7 @@ mod document;
 mod encoder;
 mod error;
 mod filter;
+mod morph;
 mod negotiation;
 mod pagination;
 mod provider;
@@ -20,6 +21,7 @@ pub use document::{
 };
 pub use error::{ErrorObject, ErrorSource, JsonApiError};
 pub use filter::Filter;
+pub use morph::{MorphTypes, MorphVariant};
 pub use pagination::{CursorPagination, PagePagination, Pagination};
 pub use provider::{JsonApiServiceProvider, service_provider};
 pub use query::{IncludeTree, QueryParameters, SortField};

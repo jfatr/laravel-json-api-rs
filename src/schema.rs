@@ -423,6 +423,16 @@ impl<M: Resource> Schema<M> {
         Ok(())
     }
 
+    /// The part of `tree` that this type accepts: below a polymorphic relationship, a path is
+    /// valid when one of its types accepts it, and the others leave it out.
+    pub(crate) fn applicable(&self, tree: &IncludeTree) -> IncludeTree {
+        tree.filter_map(|name, children| {
+            self.relationship_named(name)
+                .filter(|relationship| relationship.includable)
+                .map(|relationship| relationship.inner.applicable(children))
+        })
+    }
+
     /// The attributes of `model` that the sparse fieldset of this type asks for.
     pub(crate) fn attributes(
         &self,
@@ -549,6 +559,76 @@ impl<M: Resource> Schema<M> {
     }
 }
 
+/// A [`Schema`] with its model erased: what checking a request's parameters needs of the types its
+/// primary data may have.
+pub(crate) trait AnySchema: Send + Sync {
+    /// How many relationships deep an include path that starts at this type may go.
+    fn max_depth(&self) -> usize;
+
+    /// [`Schema::validate_include`].
+    fn validate_include(
+        &self,
+        tree: &IncludeTree,
+        depth: usize,
+        prefix: &str,
+    ) -> Result<(), JsonApiError>;
+
+    /// [`Schema::describe`].
+    fn describe(&self, types: &mut BTreeMap<&'static str, BTreeSet<String>>);
+
+    /// Whether `withCount` may name the relationship `name`.
+    fn counts(&self, name: &str) -> bool;
+}
+
+impl<M: Resource> AnySchema for Schema<M> {
+    fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
+    fn validate_include(
+        &self,
+        tree: &IncludeTree,
+        depth: usize,
+        prefix: &str,
+    ) -> Result<(), JsonApiError> {
+        Self::validate_include(self, tree, depth, prefix)
+    }
+
+    fn describe(&self, types: &mut BTreeMap<&'static str, BTreeSet<String>>) {
+        Self::describe(self, types);
+    }
+
+    fn counts(&self, name: &str) -> bool {
+        self.relationship_named(name)
+            .is_some_and(Relationship::is_countable)
+    }
+}
+
+/// Check each include path of `tree` with `check` against every one of `schemas`: one that accepts
+/// the path is enough, and a path none accepts fails with the first one's error.
+pub(crate) fn validate_include_of_any(
+    schemas: &[Arc<dyn AnySchema>],
+    tree: &IncludeTree,
+    check: impl Fn(&dyn AnySchema, &IncludeTree) -> Result<(), JsonApiError>,
+) -> Result<(), JsonApiError> {
+    for branch in tree.branches() {
+        let mut failure = None;
+        for schema in schemas {
+            match check(schema.as_ref(), &branch) {
+                Ok(()) => {
+                    failure = None;
+                    break;
+                }
+                Err(error) => failure = failure.or(Some(error)),
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 /// What every resource object of one response depends on: the request, its links, sparse
 /// fieldsets, the related resources that their type's scope hides, and the relationships of the
 /// primary data to count.
@@ -626,12 +706,28 @@ impl<'r> Context<'r> {
         parameters: &QueryParameters,
         base_url: Option<String>,
     ) -> Result<(Self, IncludeTree), JsonApiError> {
-        let schema = schema::<M>();
+        let schema: Arc<dyn AnySchema> = schema::<M>();
+        Self::for_any(request, parameters, base_url, &[schema])
+    }
+
+    /// [`for_request`](Self::for_request) when the primary data is a resource of any of
+    /// `schemas`, as the related resource of a polymorphic relationship is: a parameter is valid
+    /// when one of them accepts it, as the PHP package reads each type's own part of it.
+    pub(crate) fn for_any(
+        request: &'r Request,
+        parameters: &QueryParameters,
+        base_url: Option<String>,
+        schemas: &[Arc<dyn AnySchema>],
+    ) -> Result<(Self, IncludeTree), JsonApiError> {
         let tree = parameters.include_tree();
-        schema.validate_include(&tree, schema.max_depth, "")?;
+        validate_include_of_any(schemas, &tree, |schema, tree| {
+            schema.validate_include(tree, schema.max_depth(), "")
+        })?;
         if !parameters.fields.is_empty() {
             let mut types = BTreeMap::new();
-            schema.describe(&mut types);
+            for schema in schemas {
+                schema.describe(&mut types);
+            }
             for (kind, fields) in &parameters.fields {
                 let parameter = format!("fields[{kind}]");
                 let known = types.get(kind.as_str()).ok_or_else(|| {
@@ -651,11 +747,7 @@ impl<'r> Context<'r> {
         let mut uncountable: Vec<&str> = parameters
             .with_count
             .iter()
-            .filter(|name| {
-                schema
-                    .relationship_named(name)
-                    .is_none_or(|relationship| !relationship.is_countable())
-            })
+            .filter(|name| !schemas.iter().any(|schema| schema.counts(name)))
             .map(String::as_str)
             .collect();
         if !uncountable.is_empty() {
@@ -893,7 +985,8 @@ pub(crate) fn parse_key<M: Model>(id: &str) -> Option<M::Key> {
     parse::<M::Key>(id)
 }
 
-fn parse<T: DeserializeOwned>(text: &str) -> Option<T> {
+/// [`parse_key`] for a key type that several models share.
+pub(crate) fn parse<T: DeserializeOwned>(text: &str) -> Option<T> {
     serde_json::from_value(Value::String(text.to_owned()))
         .ok()
         .or_else(|| serde_json::from_str(text).ok())
