@@ -432,9 +432,14 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 - **Custom actions** (`action`, `action_with_id`) live under `-actions`, the prefix
   laravel-json-api's documentation registers them with (`->actions('-actions', ..)`);
   `actions_prefix("")` puts the actions registered after it right below the resource. The router
-  matches the method with the path, so an action there takes its path for its own method only: a
-  `POST` action with an id named like a relationship leaves `GET` to the related resource route,
-  and a type action whose uri spells an id leaves `GET` and `HEAD` to that resource. They
+  matches the method with the path, as Laravel's does: an action takes its path for its own method
+  only. Every other method reaches whatever route of the resource the path also matches, and a
+  route of the same method gives the path to the action. With an empty prefix, a type action whose
+  uri spells an id leaves `GET`, `HEAD` and the registered `PATCH` and `DELETE` to that resource,
+  and a `POST` action with an id named like a relationship leaves `GET` to its related resource
+  route, which a `GET` action takes. With the default prefix, `GET` on a one-segment type action
+  that doesn't answer it (`/posts/-actions/search`) reaches the related resource route with
+  `-actions` as the id: a `404` unless a resource has that id and a relationship that name. They
   negotiate the content type, read the body and check query parameter names as the built-in
   routes do, and their errors are JSON:API documents. The handler gets an `ActionRequest`
   (the framework's request, the query parameters and the server URL) and authorizes it itself,
@@ -488,11 +493,14 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 
 ### 0.5.0
 
-- Requires laravel-rust 0.4. Its router matches the method with the path, so with
-  `actions_prefix("")` an action takes its path for its own method only: a type action whose uri
-  spells an id no longer answers `405` to `GET /type/{id}`, which reaches the show route, and an
-  action with an id no longer hides the relationship route of the same name for the other
-  methods. `HEAD` reaches every `GET` route.
+- Requires laravel-rust 0.4. Its router matches the method with the path, as Laravel's does, so
+  an action takes its path for its own method only and every other method reaches the resource's
+  route on that path. With `actions_prefix("")`, a type action whose uri spells an id no longer
+  answers `405` to `GET`, `HEAD`, `PATCH` and `DELETE /type/{id}`, which reach show, update and
+  destroy, and an action with an id no longer hides the relationship route of the same name for
+  the other methods. With the default prefix, `GET` on a type action's path that the action
+  doesn't answer (`/type/-actions/search`) reaches the related resource route, a `404` instead of
+  a `405`. `HEAD` reaches every `GET` route.
 - The relationships of a custom action's answer that mixes models from several connections load
   and count through the framework, which now reads each model's relations on its own connection;
   the crate's own per-connection grouping is gone. No behaviour change.
