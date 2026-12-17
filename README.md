@@ -560,7 +560,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 
 ## Changelog
 
-### Unreleased
+### 0.5.1
 
 - Added `morph_to!`, `Relationship::morph_to` and `MorphTypes`: a polymorphic to-one relationship
   through a `#[morph_to]` relation, whose related resource has the type each row's type column
