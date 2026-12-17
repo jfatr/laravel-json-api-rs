@@ -717,40 +717,9 @@ where
         failure.map_or(Ok(scoped), Err)
     }
 
-    /// Read `read` into `models` once per connection their relation is read on
-    /// ([`related_connection`]), and once for all of them when they share one: the framework
-    /// reads a batch's relation on the connection of its first model, so a batch from several
-    /// connections, such as a custom action's answer, would read the others' related rows on the
-    /// wrong database.
-    async fn by_connection(
-        &self,
-        models: &mut [M],
-        request: &Request,
-        read: Read,
-    ) -> laravel::Result<()> {
-        let mut groups: Vec<(Option<&str>, Vec<usize>)> = Vec::new();
-        for (index, model) in models.iter().enumerate() {
-            let connection = related_connection::<M, R>(Some(model));
-            match groups.iter_mut().find(|(seen, _)| *seen == connection) {
-                Some((_, indexes)) => indexes.push(index),
-                None => groups.push((connection, vec![index])),
-            }
-        }
-        if groups.len() < 2 {
-            return self.read(models, request, read).await;
-        }
-        let groups: Vec<Vec<usize>> = groups.into_iter().map(|(_, indexes)| indexes).collect();
-        for indexes in groups {
-            let mut batch: Vec<M> = indexes.iter().map(|&index| models[index].clone()).collect();
-            self.read(&mut batch, request, read).await?;
-            for (index, model) in indexes.into_iter().zip(batch) {
-                models[index] = model;
-            }
-        }
-        Ok(())
-    }
-
-    /// Read `read` into `models`, which share a connection.
+    /// Read `read` into `models`. The framework reads a list's relation on each model's own
+    /// connection, so a list from several connections, such as a custom action's answer, gets
+    /// every model's related rows from its database.
     async fn read(&self, models: &mut [M], request: &Request, read: Read) -> laravel::Result<()> {
         match read {
             Read::Scoped => models.load(self.scoped(request)?).await,
@@ -760,7 +729,7 @@ where
     }
 }
 
-/// What [`Definition::by_connection`] reads into the models.
+/// What [`Definition::read`] reads into the models.
 #[derive(Debug, Clone, Copy)]
 enum Read {
     /// The relation under the related type's scope.
@@ -1010,7 +979,7 @@ where
             match &self.loaded {
                 Loaded::Many(_) => {
                     // The scope runs as each batch's load is built, before its rows are read.
-                    self.by_connection(models, request, Read::Scoped).await?;
+                    self.read(models, request, Read::Scoped).await?;
                     Ok(Vec::new())
                 }
                 Loaded::One(read) => {
@@ -1020,13 +989,13 @@ where
                     // a model whose resource the scope hides is left without the relation, so
                     // nothing that reads the model sees that resource.
                     if unloads {
-                        self.by_connection(models, request, Read::Unscoped).await?;
+                        self.read(models, request, Read::Unscoped).await?;
                         return self.hidden_models(models, name, request, context).await;
                     }
                     // Without a way to unload the relation, the model gets its copy from before
                     // the load back.
                     let before = models.to_vec();
-                    self.by_connection(models, request, Read::Unscoped).await?;
+                    self.read(models, request, Read::Unscoped).await?;
                     let related: Vec<&R> = models
                         .iter()
                         .filter_map(|model| read(model).flatten())
@@ -1143,7 +1112,7 @@ where
             }
             // The scope constrains the count as it constrains the load (`load`), so the count
             // matches the linkage and includes of the relation.
-            self.by_connection(models, request, Read::Count).await
+            self.read(models, request, Read::Count).await
         })
     }
 
@@ -1603,7 +1572,7 @@ pub trait SyncRelation<R: Model>: Send + 'static {
     fn linked(&self) -> Builder<R>;
 }
 
-// `JoinItem` is hidden in laravel-rust 0.3, but it bounds every write of a `ManyToMany`, and no
+// `JoinItem` is hidden in laravel-rust 0.4, but it bounds every write of a `ManyToMany`, and no
 // public trait names a relation's join row generically (AGENTS.md, rule 8). It is named here
 // only.
 impl<P: Model, R: Model, J: laravel::model::JoinItem<R>> SyncRelation<R> for ManyToMany<P, R, J>
