@@ -475,6 +475,10 @@ impl<M: Resource> ResourceRoutes<'_, M> {
     /// Register `DELETE /type/{id}`, which deletes the model with `delete`. A `delete` that also
     /// writes on other connections than the model's says so with
     /// [`writes_on`](Self::writes_on): it then runs in a transaction on each.
+    ///
+    /// Without `writes_on`, `delete` runs in no transaction, and laravel-rust runs a query outside
+    /// a transaction once more when its connection drops: a `delete` whose writes must not repeat,
+    /// such as one that also inserts a row, opens a transaction around them.
     #[allow(clippy::return_self_not_must_use)]
     pub fn destroy_with<F, Fut>(self, delete: F) -> Self
     where
