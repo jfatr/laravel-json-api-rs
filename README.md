@@ -10,12 +10,12 @@ writes and error objects with `source.pointer`.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.4", features = ["database-sqlite"] }
-laravel-json-api = "0.5"
+laravel = { package = "laravel-rust", version = "0.5", features = ["database-sqlite"] }
+laravel-json-api = "0.6"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.4. The dependency on laravel-rust is a caret
-requirement, so it combines with any 0.4.x application.
+Requires Rust 1.99 and laravel-rust 0.5. The dependency on laravel-rust is a caret
+requirement, so it combines with any 0.5.x application.
 
 ## Example
 
@@ -348,7 +348,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   with the order, even with `withCount` naming the same relationship. The models are then read by
   key through the same query, so its eager loads run; one that a concurrent write deleted or
   moved out of the query in between drops from the page. The page is read twice because
-  laravel-rust 0.4 can't add a column to a model query, nor run a model query's eager loads on
+  laravel-rust 0.5 can't add a column to a model query, nor run a model query's eager loads on
   rows another query read; with either, one statement could read the models and their counts.
   The statement orders by the count's alias (`json_api_count_<n>`, with more `_` if a column of
   the model starts with that), and the count is a subquery on the connection the index reads
@@ -497,6 +497,16 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   `writes_on(["name"])`: each gets a nested transaction around the callback and the response. They
   commit one by one, so it isn't a two-phase commit. Both apply to the write routes registered
   after them.
+- **Lost database connections**: laravel-rust runs a query once more when its connection drops,
+  except inside a transaction. Creates, updates and relationship writes run in one, so a lost
+  connection fails the request with a `500` and never applies the write twice. The built-in
+  `destroy` deletes by key, which is safe to repeat. A `destroy_with` callback without `writes_on`
+  and a custom action run in no transaction, so a write of theirs can be applied twice when the
+  database committed it before the connection dropped: open a transaction around the ones that
+  must not repeat.
+- **Localization**: validation messages and field labels come in the request's language
+  (`laravel::lang::set_locale`, `lang/*.json`), as the `detail` of each error. `status`, `title`
+  and `source` don't depend on the language, and the crate's own details are in English.
 - **Custom actions** (`action`, `action_with_id`) live under `-actions`, the prefix
   laravel-json-api's documentation registers them with (`->actions('-actions', ..)`);
   `actions_prefix("")` puts the actions registered after it right below the resource. The router
@@ -559,6 +569,18 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Multiple servers / versions | ✓ | ✓ (one `Server` per prefix) |
 
 ## Changelog
+
+### 0.6.0
+
+- Requires laravel-rust 0.5: the public API takes and returns laravel-rust types (models, query
+  builders, routes), so an application moves to both together. The crate's API doesn't change.
+- With laravel-rust 0.5, validation messages follow the request's language, and only the `detail`
+  of an error changes with it.
+- With laravel-rust 0.5, a `PATCH` whose input fills `updated_at` stores the time it sends, even
+  when it equals the stored one; before, that case stored the current time.
+- With laravel-rust 0.5, a query outside a transaction runs once more after a lost connection.
+  The writes of the built-in routes stay safe; see "Lost database connections" for `destroy_with`
+  and custom actions.
 
 ### 0.5.1
 

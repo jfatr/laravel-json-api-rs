@@ -1,0 +1,7 @@
+{
+    "The :attribute field is required.": "El campo :attribute es obligatorio.",
+    "The :attribute field must not be greater than :max characters.": "El campo :attribute no debe superar los :max caracteres.",
+    "author": "autor",
+    "title": "título",
+    "view count": "número de vistas"
+}
