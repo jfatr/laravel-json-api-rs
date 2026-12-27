@@ -10,12 +10,12 @@ writes and error objects with `source.pointer`.
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.5", features = ["database-sqlite"] }
-laravel-json-api = "0.6"
+laravel = { package = "laravel-rust", version = "0.7", features = ["database-sqlite"] }
+laravel-json-api = "0.7"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.5. The dependency on laravel-rust is a caret
-requirement, so it combines with any 0.5.x application.
+Requires Rust 1.99 and laravel-rust 0.7. The dependency on laravel-rust is a caret
+requirement, so it combines with any 0.7.x application.
 
 ## Example
 
@@ -348,7 +348,7 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
   with the order, even with `withCount` naming the same relationship. The models are then read by
   key through the same query, so its eager loads run; one that a concurrent write deleted or
   moved out of the query in between drops from the page. The page is read twice because
-  laravel-rust 0.5 can't add a column to a model query, nor run a model query's eager loads on
+  laravel-rust 0.7 can't add a column to a model query, nor run a model query's eager loads on
   rows another query read; with either, one statement could read the models and their counts.
   The statement orders by the count's alias (`json_api_count_<n>`, with more `_` if a column of
   the model starts with that), and the count is a subquery on the connection the index reads
@@ -569,6 +569,10 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Multiple servers / versions | ✓ | ✓ (one `Server` per prefix) |
 
 ## Changelog
+
+### 0.7.0
+
+- Requires Laravel Rust 0.7. Upgrade your application and this package together.
 
 ### 0.6.0
 
