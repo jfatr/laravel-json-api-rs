@@ -110,20 +110,36 @@ pub(crate) fn object<const N: usize>(members: [(&str, Value); N]) -> Map<String,
 #[derive(Debug, Default)]
 pub struct Included {
     resources: Vec<ResourceObject>,
-    positions: HashMap<(String, String), usize>,
+    /// The position in `resources` of each one, by type and then id.
+    positions: HashMap<String, HashMap<String, usize>>,
 }
 
 impl Included {
     /// Adds a resource, or merges its relationship data into the copy already included.
     pub fn add(&mut self, resource: ResourceObject) {
-        let key = (resource.kind.clone(), resource.id.clone());
-        match self.positions.get(&key) {
-            Some(&position) => self.resources[position].merge(resource),
+        if let Some(position) = self.position(&resource) {
+            self.resources[position].merge(resource);
+            return;
+        }
+        let position = self.resources.len();
+        match self.positions.get_mut(&resource.kind) {
+            Some(positions) => {
+                positions.insert(resource.id.clone(), position);
+            }
             None => {
-                self.positions.insert(key, self.resources.len());
-                self.resources.push(resource);
+                let positions = HashMap::from([(resource.id.clone(), position)]);
+                self.positions.insert(resource.kind.clone(), positions);
             }
         }
+        self.resources.push(resource);
+    }
+
+    /// Where the included copy of `resource` is, if it has one.
+    fn position(&self, resource: &ResourceObject) -> Option<usize> {
+        self.positions
+            .get(&resource.kind)?
+            .get(&resource.id)
+            .copied()
     }
 
     /// Whether no resource is included.
@@ -135,15 +151,19 @@ impl Included {
     /// relationship data they gathered into the primary copies, as the specification forbids
     /// a resource from appearing twice in one document.
     pub(crate) fn finish(self, primary: &mut [ResourceObject]) -> Vec<ResourceObject> {
-        let mut index: HashMap<(String, String), usize> = primary
+        // The position in `primary` of each included resource that is there too.
+        let repeated: HashMap<usize, usize> = primary
             .iter()
             .enumerate()
-            .map(|(position, resource)| ((resource.kind.clone(), resource.id.clone()), position))
+            .filter_map(|(position, resource)| Some((self.position(resource)?, position)))
             .collect();
-        let mut included = Vec::with_capacity(self.resources.len());
-        for resource in self.resources {
-            match index.get_mut(&(resource.kind.clone(), resource.id.clone())) {
-                Some(position) => primary[*position].merge(resource),
+        if repeated.is_empty() {
+            return self.resources;
+        }
+        let mut included = Vec::with_capacity(self.resources.len() - repeated.len());
+        for (position, resource) in self.resources.into_iter().enumerate() {
+            match repeated.get(&position) {
+                Some(&position) => primary[position].merge(resource),
                 None => included.push(resource),
             }
         }
