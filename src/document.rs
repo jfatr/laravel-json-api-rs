@@ -39,6 +39,30 @@ impl ResourceObject {
         identifier(&self.kind, &self.id)
     }
 
+    /// This object as JSON, member for member what its `Serialize` writes, without copying the
+    /// members.
+    pub(crate) fn into_value(self) -> Value {
+        let mut members = Map::with_capacity(6);
+        members.insert("type".to_owned(), Value::String(self.kind));
+        members.insert("id".to_owned(), Value::String(self.id));
+        if !self.attributes.is_empty() {
+            members.insert("attributes".to_owned(), Value::Object(self.attributes));
+        }
+        if !self.relationships.is_empty() {
+            members.insert(
+                "relationships".to_owned(),
+                Value::Object(self.relationships),
+            );
+        }
+        if let Some(links) = self.links {
+            members.insert("links".to_owned(), Value::Object(links));
+        }
+        if let Some(meta) = self.meta {
+            members.insert("meta".to_owned(), Value::Object(meta));
+        }
+        Value::Object(members)
+    }
+
     /// Adds the relationship data of `other`, the same resource reached at another position,
     /// that this object doesn't hold yet.
     pub(crate) fn merge(&mut self, other: Self) {
@@ -227,5 +251,46 @@ impl IntoResponse for JsonApiResponse {
             headers.insert(header::LOCATION, value);
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            _ => unreachable!("the tests pass objects"),
+        }
+    }
+
+    #[test]
+    fn into_value_writes_what_serialize_does() {
+        let bare = ResourceObject {
+            kind: "posts".to_owned(),
+            id: "1".to_owned(),
+            attributes: Map::new(),
+            relationships: Map::new(),
+            links: None,
+            meta: None,
+        };
+        let full = ResourceObject {
+            attributes: map(json!({ "zeta": 1.5, "alpha": null })),
+            relationships: map(json!({ "author": { "data": null } })),
+            links: Some(map(json!({ "self": "/posts/1" }))),
+            meta: Some(map(json!({ "state": "live" }))),
+            ..bare.clone()
+        };
+        // An empty map that is present is written, unlike empty attributes.
+        let empty = ResourceObject {
+            links: Some(Map::new()),
+            meta: Some(Map::new()),
+            ..bare.clone()
+        };
+        for resource in [bare, full, empty] {
+            let serialized = serde_json::to_string(&resource).unwrap();
+            assert_eq!(resource.into_value().to_string(), serialized);
+        }
     }
 }
