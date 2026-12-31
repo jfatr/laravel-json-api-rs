@@ -1099,7 +1099,7 @@ impl<M: Model<Key: Decode>> FromRow for KeyCounts<M> {
         let key = row.try_get(0)?;
         // The counts follow the key and the model's columns.
         let first = 1 + M::META.columns.len();
-        let total = row.column_names().len();
+        let total = row.len();
         if total <= first {
             return Err(laravel::Error::msg(
                 "a countable sort's row doesn't end with the count columns it selected",
