@@ -647,10 +647,12 @@ struct Definition<F, M, R> {
 
 impl<F, M, R: Resource> Definition<F, M, R> {
     /// The related models a parent holds, or `None` when the relation isn't loaded.
-    fn loaded_of<'a>(&self, parent: &'a M) -> Option<Vec<&'a R>> {
+    fn loaded_of<'a>(&self, parent: &'a M) -> Option<&'a [R]> {
         match &self.loaded {
-            Loaded::One(read) => read(parent).map(|related| related.into_iter().collect()),
-            Loaded::Many(read) => read(parent).map(|related| related.iter().collect()),
+            Loaded::One(read) => {
+                read(parent).map(|related| related.map_or(&[][..], std::slice::from_ref))
+            }
+            Loaded::Many(read) => read(parent),
         }
     }
 
@@ -668,12 +670,15 @@ impl<F, M, R: Resource> Definition<F, M, R> {
 
     /// The related models a parent holds, without those the request's scope hides, or `None`
     /// when the relation isn't loaded.
-    fn related_of<'a>(&self, parent: &'a M, context: &Context<'_>) -> Option<Vec<&'a R>> {
+    fn related_of<'a>(
+        &self,
+        parent: &'a M,
+        context: &'a Context<'_>,
+    ) -> Option<impl Iterator<Item = &'a R>> {
         self.loaded_of(parent).map(|related| {
             related
-                .into_iter()
-                .filter(|model| !context.is_hidden(R::TYPE, &identity(*model)))
-                .collect()
+                .iter()
+                .filter(move |model| !context.is_hidden(R::TYPE, &identity(*model)))
         })
     }
 }
@@ -1040,7 +1045,7 @@ where
 
     fn linkage(&self, model: &M, name: &str, context: &Context<'_>) -> Option<Value> {
         let identify = |related: &R| identifier(R::TYPE, &key_of(related).to_string());
-        let Some(related) = self.related_of(model, context) else {
+        let Some(mut related) = self.related_of(model, context) else {
             if context.is_withheld(M::TYPE, &identity(model), name) {
                 return Some(Value::Null);
             }
@@ -1054,9 +1059,13 @@ where
             return Some(if hidden { Value::Null } else { linkage });
         };
         Some(if self.is_many() {
-            Value::Array(related.into_iter().map(identify).collect())
+            // Filtering loses the exact length. Use the loaded count to avoid growing a
+            // separate linkage array for every parent.
+            let mut data = Vec::with_capacity(related.size_hint().1.unwrap_or_default());
+            data.extend(related.map(identify));
+            Value::Array(data)
         } else {
-            related.into_iter().next().map_or(Value::Null, identify)
+            related.next().map_or(Value::Null, identify)
         })
     }
 
@@ -1311,8 +1320,8 @@ where
         Box::pin(async move {
             let related: Vec<R> = self
                 .related_of(parent, context)
-                .unwrap_or_default()
                 .into_iter()
+                .flatten()
                 .cloned()
                 .collect();
             let (data, included) = encoder::compound(related, tree, request, context, &[]).await?;
