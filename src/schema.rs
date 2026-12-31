@@ -728,10 +728,10 @@ struct Visibility {
     /// The related resources the scope hides, by type and identity (connection and id). A scope
     /// depends on the request and the type alone, so a resource hidden through one relationship
     /// is hidden through every other.
-    hidden: HashSet<(&'static str, Identity)>,
-    /// The models, by type, identity and relationship name, left without a to-one relation
+    hidden: HashMap<&'static str, HashSet<Identity>>,
+    /// The models, by type, relationship name and identity, left without a to-one relation
     /// whose resource the scope hid as it loaded: their linkage reads `null`.
-    withheld: HashSet<(&'static str, Identity, String)>,
+    withheld: HashMap<&'static str, HashMap<String, HashSet<Identity>>>,
 }
 
 /// A model's connection (`None`: the default one) and id.
@@ -748,12 +748,17 @@ impl<'r> Context<'r> {
     pub(crate) fn hide(&self, kind: &'static str, identities: impl IntoIterator<Item = Identity>) {
         self.visibility()
             .hidden
-            .extend(identities.into_iter().map(|identity| (kind, identity)));
+            .entry(kind)
+            .or_default()
+            .extend(identities);
     }
 
     /// Whether the request's scope hides the resource of `kind` with `identity`.
     pub(crate) fn is_hidden(&self, kind: &'static str, identity: &Identity) -> bool {
-        self.visibility().hidden.contains(&(kind, identity.clone()))
+        self.visibility()
+            .hidden
+            .get(kind)
+            .is_some_and(|hidden| hidden.contains(identity))
     }
 
     /// Record that the model of `kind` with `identity` was left without its to-one relation
@@ -761,14 +766,20 @@ impl<'r> Context<'r> {
     pub(crate) fn withhold(&self, kind: &'static str, identity: Identity, name: &str) {
         self.visibility()
             .withheld
-            .insert((kind, identity, name.to_owned()));
+            .entry(kind)
+            .or_default()
+            .entry(name.to_owned())
+            .or_default()
+            .insert(identity);
     }
 
     /// Whether the model of `kind` with `identity` was left without its to-one relation `name`.
     pub(crate) fn is_withheld(&self, kind: &'static str, identity: &Identity, name: &str) -> bool {
         self.visibility()
             .withheld
-            .contains(&(kind, identity.clone(), name.to_owned()))
+            .get(kind)
+            .and_then(|names| names.get(name))
+            .is_some_and(|withheld| withheld.contains(identity))
     }
 
     pub(crate) fn wants(&self, kind: &str, field: &str) -> bool {
