@@ -42,7 +42,12 @@ impl ResourceObject {
     /// This object as JSON, member for member what its `Serialize` writes, without copying the
     /// members.
     pub(crate) fn into_value(self) -> Value {
-        let mut members = Map::with_capacity(6);
+        let mut members = Map::with_capacity(
+            2 + usize::from(!self.attributes.is_empty())
+                + usize::from(!self.relationships.is_empty())
+                + usize::from(self.links.is_some())
+                + usize::from(self.meta.is_some()),
+        );
         members.insert("type".to_owned(), Value::String(self.kind));
         members.insert("id".to_owned(), Value::String(self.id));
         if !self.attributes.is_empty() {
@@ -84,7 +89,20 @@ impl ResourceObject {
 
 /// A resource identifier object, `{"type": .., "id": ..}`.
 pub fn identifier(kind: &str, id: &str) -> Value {
-    json!({ "type": kind, "id": id })
+    Value::Object(object([
+        ("type", Value::String(kind.to_owned())),
+        ("id", Value::String(id.to_owned())),
+    ]))
+}
+
+/// An object with `members`, allocated for them alone: a document holds one or more of these
+/// small objects per resource, and one that grows as `json!` fills it reserves room for four.
+pub(crate) fn object<const N: usize>(members: [(&str, Value); N]) -> Map<String, Value> {
+    let mut object = Map::with_capacity(N);
+    for (name, value) in members {
+        object.insert(name.to_owned(), value);
+    }
+    object
 }
 
 /// The resources of a compound document's `included` member: each resource once, in the order
