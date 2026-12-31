@@ -897,7 +897,9 @@ pub(crate) fn probe_scope_on<R: Resource>(
     request: &Request,
     connection: Option<&str>,
 ) -> laravel::Result<()> {
-    scoped_query::<R>(request, connection).map(drop)
+    // Only the scope's error matters here. There are no rows to compare or filter yet.
+    let connection = connection_name::<R>(connection);
+    R::scope(request, query_on::<R>(None).connection(connection.as_str())).map(drop)
 }
 
 /// The ids among `keys` that `query` finds, CHUNK keys per query.
