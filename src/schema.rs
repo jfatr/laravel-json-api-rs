@@ -1,6 +1,6 @@
 //! Schemas: how a model is exposed as a JSON:API resource type.
 
-use crate::document::ResourceObject;
+use crate::document::{ResourceObject, object};
 use crate::error::JsonApiError;
 use crate::filter::Filter;
 use crate::pagination::Pagination;
@@ -569,25 +569,31 @@ impl<M: Resource> Schema<M> {
             .base_url
             .as_ref()
             .map(|base| format!("{base}/{}/{id}", M::TYPE));
-        let mut relationships = Map::new();
-        for relationship in &self.relationships {
-            if !context.wants(M::TYPE, &relationship.name) {
-                continue;
-            }
-            let mut member = Map::new();
-            if let Some(url) = &self_url {
-                member.insert(
-                    "links".to_owned(),
-                    serde_json::json!({
-                        "self": format!("{url}/relationships/{}", relationship.name),
-                        "related": format!("{url}/{}", relationship.name),
-                    }),
-                );
-            }
-            if let Some(data) = relationship
+        let wanted = self
+            .relationships
+            .iter()
+            .filter(|relationship| context.wants(M::TYPE, &relationship.name));
+        let mut relationships = Map::with_capacity(wanted.clone().count());
+        for relationship in wanted {
+            let links = self_url.as_ref().map(|url| {
+                let name = relationship.name.as_str();
+                Value::Object(object([
+                    (
+                        "self",
+                        Value::String([url, "/relationships/", name].concat()),
+                    ),
+                    ("related", Value::String([url, "/", name].concat())),
+                ]))
+            });
+            let data = relationship
                 .inner
-                .linkage(model, &relationship.name, context)
-            {
+                .linkage(model, &relationship.name, context);
+            let mut member =
+                Map::with_capacity(usize::from(links.is_some()) + usize::from(data.is_some()));
+            if let Some(links) = links {
+                member.insert("links".to_owned(), links);
+            }
+            if let Some(data) = data {
                 member.insert("data".to_owned(), data);
             }
             if !member.is_empty() {
@@ -599,11 +605,7 @@ impl<M: Resource> Schema<M> {
             id,
             attributes: self.attributes(model, context)?,
             relationships,
-            links: self_url.map(|url| {
-                let mut links = Map::new();
-                links.insert("self".to_owned(), Value::String(url));
-                links
-            }),
+            links: self_url.map(|url| object([("self", Value::String(url))])),
             meta: self
                 .meta
                 .as_ref()
