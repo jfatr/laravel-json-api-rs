@@ -70,6 +70,7 @@ impl Server {
             routes(&mut Resources {
                 router,
                 server: Arc::clone(&server),
+                registered: Vec::new(),
             });
         };
         if server.path.is_empty() {
@@ -77,6 +78,30 @@ impl Server {
         } else {
             router.prefix(&server.path).group(register);
         }
+    }
+
+    /// The resources that `routes` registers, in its order, without adding a route to the
+    /// application. Name the function that you pass to [`routes`](Self::routes), and a test can
+    /// check a rule over all of them, such as that no index returns every row:
+    ///
+    /// ```ignore
+    /// fn resources(server: &mut Resources<'_>) {
+    ///     server.resource::<Post>();
+    ///     server.resource::<Tag>();
+    /// }
+    ///
+    /// for resource in Server::new("/api/v1").resources(resources) {
+    ///     assert!(resource.default_page_size().is_some(), "{}", resource.kind());
+    /// }
+    /// ```
+    pub fn resources(&self, routes: impl FnOnce(&mut Resources<'_>)) -> Vec<ResourceInfo> {
+        let mut resources = Resources {
+            router: &mut Router::default(),
+            server: Arc::new(self.clone()),
+            registered: Vec::new(),
+        };
+        routes(&mut resources);
+        resources.registered
     }
 
     /// The server's URL as the request reached it: the origin and the request path without the
@@ -125,6 +150,35 @@ struct RelationshipParameters {
 pub struct Resources<'r> {
     router: &'r mut Router,
     server: Arc<Server>,
+    registered: Vec<ResourceInfo>,
+}
+
+/// A resource that a [`Server`] registers, as [`Server::resources`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceInfo {
+    kind: &'static str,
+    pagination: Option<Pagination>,
+}
+
+impl ResourceInfo {
+    /// The resource type, such as `posts`.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        self.kind
+    }
+
+    /// How the index paginates, or `None` when it always returns every resource.
+    #[must_use]
+    pub const fn pagination(&self) -> Option<&Pagination> {
+        self.pagination.as_ref()
+    }
+
+    /// How many resources the index returns to a request without a `page` parameter, or `None`
+    /// when it returns every one: the schema has no pagination, or paginates only when requested.
+    #[must_use]
+    pub fn default_page_size(&self) -> Option<u64> {
+        self.pagination.as_ref()?.default_size()
+    }
 }
 
 impl Resources<'_> {
@@ -132,6 +186,10 @@ impl Resources<'_> {
     /// relationship routes of each relationship. Chain the write routes you want.
     pub fn resource<M: Resource>(&mut self) -> ResourceRoutes<'_, M> {
         let kind = M::TYPE;
+        self.registered.push(ResourceInfo {
+            kind,
+            pagination: schema::<M>().pagination.clone(),
+        });
         let server = &self.server;
         self.router.get(
             &format!("/{kind}"),

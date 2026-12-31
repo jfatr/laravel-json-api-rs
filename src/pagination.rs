@@ -21,6 +21,18 @@ pub enum Pagination {
     Cursor(CursorPagination),
 }
 
+impl Pagination {
+    /// The size of the page that a request without a `page` parameter gets, or `None` when it
+    /// gets every resource.
+    pub(crate) fn default_size(&self) -> Option<u64> {
+        let (default, max, always) = match self {
+            Self::Page(page) => (page.default_size, page.max_size, page.always),
+            Self::Cursor(cursor) => (cursor.default_limit, cursor.max_limit, cursor.always),
+        };
+        always.then_some(default.min(max).max(1))
+    }
+}
+
 impl From<PagePagination> for Pagination {
     fn from(pagination: PagePagination) -> Self {
         Self::Page(pagination)

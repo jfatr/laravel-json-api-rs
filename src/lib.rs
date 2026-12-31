@@ -30,6 +30,6 @@ pub use relationship::__one;
 pub use relationship::{
     CountOf, LoadedMany, LoadedOne, OneValue, Relationship, SyncRelation, UnloadOne,
 };
-pub use routes::{ResourceRoutes, Resources, Server};
+pub use routes::{ResourceInfo, ResourceRoutes, Resources, Server};
 pub use schema::{Action, Naming, RenameAll, Resource, Schema};
 pub use sort::Sort;
