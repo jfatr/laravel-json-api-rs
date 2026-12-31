@@ -184,6 +184,29 @@ pub struct Schema<M> {
     pub(crate) pagination: Option<Pagination>,
     pub(crate) max_depth: usize,
     rename_all: Option<RenameAll>,
+    layouts: [OnceLock<Layout>; LAYOUTS],
+}
+
+/// How many key sets a schema remembers the [`Layout`] of. A model has one, and one more for each
+/// combination of its `skip_serializing_if` fields that its rows leave out; past this many, the
+/// mapping of the others is worked out for each row.
+const LAYOUTS: usize = 8;
+
+/// The attributes that the columns of a model serialized with one set of keys become. The rename
+/// rule and the errors of an ambiguous or unknown key depend on that set alone, so a model with
+/// the same keys has the same layout.
+struct Layout {
+    /// The serialized keys, in order.
+    keys: Vec<String>,
+    /// The serialized key and the attribute name of each column that isn't hidden, in column
+    /// order.
+    attributes: Vec<(String, String)>,
+}
+
+impl Layout {
+    fn matches(&self, serialized: &Map<String, Value>) -> bool {
+        self.keys.len() == serialized.len() && self.keys.iter().eq(serialized.keys())
+    }
 }
 
 impl<M> fmt::Debug for Schema<M> {
@@ -222,6 +245,7 @@ impl<M: Resource> Schema<M> {
             pagination: None,
             max_depth: 1,
             rename_all: None,
+            layouts: Default::default(),
         }
     }
 
@@ -439,33 +463,87 @@ impl<M: Resource> Schema<M> {
         model: &M,
         context: &Context<'_>,
     ) -> Result<Map<String, Value>, laravel::Error> {
-        let mut serialized = serialized_columns(model)?;
+        let serialized = serialized_columns(model)?;
+        // Layouts fill the slots in order, so the first empty one ends the search.
+        for slot in &self.layouts {
+            match slot.get() {
+                Some(layout) if layout.matches(&serialized) => {
+                    return Ok(self.laid_out(layout, serialized, model, context));
+                }
+                Some(_) => {}
+                None => {
+                    let layout = self.layout(&serialized)?;
+                    let layout = slot.get_or_init(|| layout);
+                    // Another thread may have filled the slot with other keys.
+                    if layout.matches(&serialized) {
+                        return Ok(self.laid_out(layout, serialized, model, context));
+                    }
+                }
+            }
+        }
+        let layout = self.layout(&serialized)?;
+        Ok(self.laid_out(&layout, serialized, model, context))
+    }
+
+    /// The attributes of `model`, whose columns are `serialized`, which `layout` matches.
+    fn laid_out(
+        &self,
+        layout: &Layout,
+        mut serialized: Map<String, Value>,
+        model: &M,
+        context: &Context<'_>,
+    ) -> Map<String, Value> {
+        let fields = layout.attributes.len() + self.computed.len();
+        let mut attributes = Map::with_capacity(match context.fields.get(M::TYPE) {
+            Some(wanted) => fields.min(wanted.len()),
+            None => fields,
+        });
+        for (key, name) in &layout.attributes {
+            if context.wants(M::TYPE, name)
+                && let Some((key, value)) = serialized.remove_entry(key)
+            {
+                // Most names are their key: keep its allocation.
+                let name = if key == *name { key } else { name.clone() };
+                attributes.insert(name, value);
+            }
+        }
+        for (name, value) in &self.computed {
+            if context.wants(M::TYPE, name) {
+                attributes.insert(name.clone(), value(model));
+            }
+        }
+        attributes
+    }
+
+    /// The layout of a model that serializes as `serialized`, or the error that its keys can't be
+    /// told apart or belong to no column.
+    fn layout(&self, serialized: &Map<String, Value>) -> Result<Layout, laravel::Error> {
         // A declared rule maps the columns on its own; without one it is inferred, and only
         // an unambiguous mapping is used.
         let rule = match self.rename_all {
             Some(rule) => {
-                unique_claimants::<M>(&rule.claims::<M>(&serialized))?;
+                unique_claimants::<M>(&rule.claims::<M>(serialized))?;
                 rule
             }
-            None => RenameAll::of::<M>(&serialized)?,
+            None => RenameAll::of::<M>(serialized)?,
         };
         let key = M::META.key.name();
-        let mut attributes = Map::new();
+        let mut left: Map<String, Value> = serialized
+            .keys()
+            .map(|key| (key.clone(), Value::Null))
+            .collect();
+        let mut attributes = Vec::with_capacity(serialized.len());
         for field in M::META.columns {
             // A column whose key serialization left out is `#[serde(skip)]`: not an attribute.
-            let Some(value) = serialized.remove(&rule.apply(field.field)) else {
+            let Some((serialized, _)) = left.remove_entry(&rule.apply(field.field)) else {
                 continue;
             };
             let name = self.naming.apply(field.field);
-            if field.name == key
-                || self.is_hidden(field.field, &name)
-                || !context.wants(M::TYPE, &name)
-            {
-                continue;
+            if field.name != key && !self.is_hidden(field.field, &name) {
+                attributes.push((serialized, name));
             }
-            attributes.insert(name, value);
         }
-        if let Some(left) = serialized.keys().next() {
+        if let Some(left) = left.keys().next() {
             return Err(laravel::Error::msg(format!(
                 "{} serializes the key `{left}`, which belongs to no column: check that \
                  `Schema::serde_rename_all` matches the model's `#[serde(rename_all)]`; a \
@@ -474,12 +552,10 @@ impl<M: Resource> Schema<M> {
                 M::META.name
             )));
         }
-        for (name, value) in &self.computed {
-            if context.wants(M::TYPE, name) {
-                attributes.insert(name.clone(), value(model));
-            }
-        }
-        Ok(attributes)
+        Ok(Layout {
+            keys: serialized.keys().cloned().collect(),
+            attributes,
+        })
     }
 
     /// The resource object of `model`, with the linkage of the relationships it has loaded.
