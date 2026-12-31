@@ -7,7 +7,7 @@ use crate::error::JsonApiError;
 use crate::query::{IncludeTree, QueryParameters};
 use crate::relationship::{
     AnyRelationship, BoxFuture, Linked, LoadedOne, Mode, Relationship, UnloadOne, column_value,
-    hidden_keys, identity, include_models, input_id, missing_links, probe_scope_on,
+    hidden_refs, identity, include_models, input_id, missing_links, probe_scope_on,
 };
 use crate::schema::{
     AnySchema, Context, Resource, column_of, connection_of, key_of, parse, schema,
@@ -96,10 +96,10 @@ trait AnyVariant<E>: Send + Sync {
     /// [`probe_scope_on`] does.
     fn probe(&self, request: &Request, parent: Option<&str>) -> laravel::Result<()>;
 
-    /// The rows among `keys` that the type's scope hides, as [`hidden_keys`] finds them.
+    /// The rows among `keys` that the type's scope hides, as [`hidden_refs`] finds them.
     fn hidden<'a>(
         &'a self,
-        keys: Vec<Keyed<E::Key>>,
+        keys: &'a [Keyed<E::Key>],
         request: &'a Request,
     ) -> BoxFuture<'a, laravel::Result<HashSet<Keyed<String>>>>
     where
@@ -169,10 +169,14 @@ where
 
     fn hidden<'a>(
         &'a self,
-        keys: Vec<Keyed<E::Key>>,
+        keys: &'a [Keyed<E::Key>],
         request: &'a Request,
     ) -> BoxFuture<'a, laravel::Result<HashSet<Keyed<String>>>> {
-        Box::pin(hidden_keys::<N>(keys, request))
+        Box::pin(hidden_refs::<N>(
+            keys.iter()
+                .map(|(connection, key)| (connection.as_deref(), key)),
+            request,
+        ))
     }
 
     fn missing<'a>(
@@ -348,20 +352,22 @@ where
     ) -> laravel::Result<Vec<usize>> {
         let mut holding = Vec::new();
         for variant in &self.variants {
-            let held: Vec<(usize, Keyed<E::Key>)> = models
+            let (indices, keys): (Vec<_>, Vec<_>) = models
                 .iter()
                 .enumerate()
                 .filter_map(|(index, model)| {
                     let value = (self.loaded)(model).flatten()?;
                     Some((index, variant.held(value)?))
                 })
-                .collect();
-            if held.is_empty() {
+                .unzip();
+            if keys.is_empty() {
                 continue;
             }
-            let keys = held.iter().map(|(_, key)| key.clone()).collect();
-            let hidden = variant.hidden(keys, request).await?;
-            for (index, (connection, key)) in held {
+            let hidden = variant.hidden(&keys, request).await?;
+            if hidden.is_empty() {
+                continue;
+            }
+            for (index, (connection, key)) in indices.into_iter().zip(keys) {
                 if hidden.contains(&(connection, key.to_string())) {
                     context.withhold(M::TYPE, identity(&models[index]), name);
                     holding.push(index);
@@ -483,7 +489,7 @@ where
             }
             for variant in &self.variants {
                 if let Some(rows) = written.remove(variant.kind()) {
-                    context.hide(variant.kind(), variant.hidden(rows, request).await?);
+                    context.hide(variant.kind(), variant.hidden(&rows, request).await?);
                 }
             }
             Ok(holding)

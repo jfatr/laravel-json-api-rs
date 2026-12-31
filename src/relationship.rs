@@ -708,6 +708,9 @@ where
             return Ok(Vec::new());
         }
         let hidden = hidden_ids::<R>(&related, request).await?;
+        if hidden.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut holding = Vec::new();
         for (index, model) in models.iter().enumerate() {
             let holds_hidden = self
@@ -926,44 +929,58 @@ async fn hidden_ids<R: Resource>(
     related: &[&R],
     request: &Request,
 ) -> laravel::Result<HashSet<(Option<String>, String)>> {
-    let keys = related.iter().map(|model| {
-        let connection = connection_of(*model).map(str::to_owned);
-        (connection, key_of(*model).clone())
-    });
-    hidden_keys::<R>(keys, request).await
+    let keys = related
+        .iter()
+        .map(|&model| (connection_of(model), key_of(model)));
+    hidden_refs::<R>(keys, request).await
 }
 
-/// The identities among `keys`, related rows by connection and key, that `R::scope` hides for
-/// the request: one query per connection, none where the scope adds no clause, and every key of a
-/// connection the scope moves away from.
+/// Check owned keys from foreign columns.
 pub(crate) async fn hidden_keys<R: Resource>(
     keys: impl IntoIterator<Item = (Option<String>, R::Key)>,
     request: &Request,
 ) -> laravel::Result<HashSet<(Option<String>, String)>> {
-    let mut groups: BTreeMap<Option<String>, BTreeMap<String, R::Key>> = BTreeMap::new();
+    let keys: Vec<_> = keys.into_iter().collect();
+    hidden_refs::<R>(
+        keys.iter()
+            .map(|(connection, key)| (connection.as_deref(), key)),
+        request,
+    )
+    .await
+}
+
+/// Group by connection before running the scope. Only a scope that can hide rows needs
+/// string ids. Keep the same sorted, distinct ids for each query chunk.
+pub(crate) async fn hidden_refs<'a, R: Resource>(
+    keys: impl IntoIterator<Item = (Option<&'a str>, &'a R::Key)>,
+    request: &Request,
+) -> laravel::Result<HashSet<(Option<String>, String)>> {
+    let mut groups = BTreeMap::new();
     for (connection, key) in keys {
-        groups
-            .entry(connection)
-            .or_default()
-            .entry(key.to_string())
-            .or_insert(key);
+        groups.entry(connection).or_insert_with(Vec::new).push(key);
     }
     let mut hidden = HashSet::new();
     for (connection, keys) in groups {
-        let query = match scoped_query::<R>(request, connection.as_deref())? {
+        let query = match scoped_query::<R>(request, connection)? {
             Scoped::Rows { narrows: false, .. } => continue,
-            Scoped::Rows { query, .. } => *query,
-            Scoped::Nowhere => {
-                hidden.extend(keys.into_keys().map(|id| (connection.clone(), id)));
-                continue;
-            }
+            Scoped::Rows { query, .. } => Some(query),
+            Scoped::Nowhere => None,
         };
-        let values: Vec<R::Key> = keys.values().cloned().collect();
-        let found = found_ids(&query, &values).await?;
+        let mut distinct = BTreeMap::new();
+        for key in keys {
+            distinct.entry(key.to_string()).or_insert(key);
+        }
+        let found = if let Some(query) = query {
+            let values: Vec<_> = distinct.values().copied().cloned().collect();
+            found_ids(&query, &values).await?
+        } else {
+            HashSet::new()
+        };
         hidden.extend(
-            keys.into_keys()
+            distinct
+                .into_keys()
                 .filter(|id| !found.contains(id))
-                .map(|id| (connection.clone(), id)),
+                .map(|id| (connection.map(str::to_owned), id)),
         );
     }
     Ok(hidden)
