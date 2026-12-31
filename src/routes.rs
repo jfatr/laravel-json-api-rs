@@ -1624,14 +1624,11 @@ async fn check_linkage<M: Resource>(
     must_exist: bool,
 ) -> Result<Vec<Linked>, JsonApiError> {
     let name = &relationship.name;
-    let identifiers: Vec<(String, &Value)> = match (relationship.inner.is_many(), data) {
-        (true, Value::Array(items)) => items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| (format!("{pointer}/{index}"), item))
-            .collect(),
-        (false, Value::Null) => vec![],
-        (false, Value::Object(_)) => vec![(pointer.to_owned(), data)],
+    let many = relationship.inner.is_many();
+    let identifiers: &[Value] = match (many, data) {
+        (true, Value::Array(items)) => items,
+        (false, Value::Null) => &[],
+        (false, Value::Object(_)) => std::slice::from_ref(data),
         (true, _) => {
             return Err(JsonApiError::bad_document(
                 pointer,
@@ -1645,15 +1642,23 @@ async fn check_linkage<M: Resource>(
             ));
         }
     };
+    // Where the identifier at `index` is, written only for the one an error names.
+    let at = |index: usize| {
+        if many {
+            format!("{pointer}/{index}")
+        } else {
+            pointer.to_owned()
+        }
+    };
     let related_types = relationship.related_types();
     let mut linked: Vec<Linked> = Vec::with_capacity(identifiers.len());
-    for (at, identifier) in &identifiers {
+    for (index, identifier) in identifiers.iter().enumerate() {
         let (Some(kind), Some(id)) = (
             identifier.get("type").and_then(Value::as_str),
             identifier.get("id").and_then(Value::as_str),
         ) else {
             return Err(JsonApiError::bad_document(
-                at.clone(),
+                at(index),
                 "A resource identifier must have string type and id members.",
             ));
         };
@@ -1667,7 +1672,7 @@ async fn check_linkage<M: Resource>(
                         related_types.join(", ")
                     ),
                 )
-                .pointer(format!("{at}/type"))],
+                .pointer(format!("{}/type", at(index)))],
             ));
         };
         linked.push((kind, id.to_owned()));
@@ -1676,19 +1681,21 @@ async fn check_linkage<M: Resource>(
         // Removing a resource that is already gone succeeds (JSON:API 1.0 §Deleting from to-many).
         // One the related scope hides goes on to the writer, which unlinks it whether the scope
         // shows it or not, as the PHP package's detach does.
-        let absent = relationship
+        let absent: HashSet<Linked> = relationship
             .inner
             .missing(linked.clone(), None, parent_connection)
-            .await?;
-        return Ok(linked
+            .await?
             .into_iter()
-            .filter(|link| !absent.contains(link))
-            .collect());
+            .collect();
+        linked.retain(|link| !absent.contains(link));
+        return Ok(linked);
     }
-    let missing = relationship
+    let missing: HashSet<Linked> = relationship
         .inner
         .missing(linked.clone(), Some(request), parent_connection)
-        .await?;
+        .await?
+        .into_iter()
+        .collect();
     if let Some(position) = linked.iter().position(|link| missing.contains(link)) {
         let (kind, id) = &linked[position];
         return Err(JsonApiError::from_errors(
@@ -1697,7 +1704,7 @@ async fn check_linkage<M: Resource>(
                 StatusCode::NOT_FOUND,
                 format!("The related resource {kind} {id} does not exist."),
             )
-            .pointer(identifiers[position].0.clone())],
+            .pointer(at(position))],
         ));
     }
     Ok(linked)
@@ -2101,7 +2108,9 @@ async fn write_relationship<M: Resource>(
         mode != Mode::Detach,
     )
     .await?;
-    let requested: HashSet<Linked> = linked.iter().cloned().collect();
+    // Only a `PATCH` compares what it stored with what was requested.
+    let requested: Option<HashSet<Linked>> =
+        (mode == Mode::Replace).then(|| linked.iter().cloned().collect());
     let connections = relationship.inner.connections(&model);
     // The writer decides what the request may change and checks what it wrote; a refusal, before
     // or after writing, leaves the transaction as an error, so nothing it wrote is kept. A
@@ -2116,13 +2125,13 @@ async fn write_relationship<M: Resource>(
         {
             return Err(Refused(detail).into());
         }
-        if mode != Mode::Replace {
+        let Some(requested) = &requested else {
             return Ok(None);
-        }
+        };
         let stored = crate::relationship::stored(&model).await?;
         // JSON:API 1.0 §Responses: 204 when the relationship holds exactly what was requested,
         // even where the scope keeps part of it out of the answer.
-        if relationship.inner.stored_links(stored.clone()).await? == requested {
+        if relationship.inner.stored_links(stored.clone()).await? == *requested {
             return Ok(None);
         }
         relationship_document(server, relationship, stored, request, &context, false)
