@@ -567,8 +567,14 @@ GET /api/v1/posts?include=author,comments.author&fields[users]=name&sort=-viewCo
 | Custom writes on other connections rolled back with the request | — (one transaction on the model's connection) | ✓ (`stores_on`, `writes_on`) |
 | Attribute names declared per field (`Str::make('ticketNumber', column)`) | ✓ | Partial: names come from the Rust fields through `Naming`; the model's serde `rename_all` is declared with `serde_rename_all` |
 | Multiple servers / versions | ✓ | ✓ (one `Server` per prefix) |
+| Listing the registered resources and their pagination (`ServerRepository`, `schemas()`) | ✓ | ✓ (`Server::resources`) |
 
 ## Changelog
+
+### Unreleased
+
+- `Server::resources` lists the resources that a server registers, with their pagination, so a test of the
+  application can check a rule over all of them, such as that no index returns every row by default.
 
 ### 0.7.0
 
