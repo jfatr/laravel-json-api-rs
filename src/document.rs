@@ -39,6 +39,35 @@ impl ResourceObject {
         identifier(&self.kind, &self.id)
     }
 
+    /// This object as JSON, member for member what its `Serialize` writes, without copying the
+    /// members.
+    pub(crate) fn into_value(self) -> Value {
+        let mut members = Map::with_capacity(
+            2 + usize::from(!self.attributes.is_empty())
+                + usize::from(!self.relationships.is_empty())
+                + usize::from(self.links.is_some())
+                + usize::from(self.meta.is_some()),
+        );
+        members.insert("type".to_owned(), Value::String(self.kind));
+        members.insert("id".to_owned(), Value::String(self.id));
+        if !self.attributes.is_empty() {
+            members.insert("attributes".to_owned(), Value::Object(self.attributes));
+        }
+        if !self.relationships.is_empty() {
+            members.insert(
+                "relationships".to_owned(),
+                Value::Object(self.relationships),
+            );
+        }
+        if let Some(links) = self.links {
+            members.insert("links".to_owned(), Value::Object(links));
+        }
+        if let Some(meta) = self.meta {
+            members.insert("meta".to_owned(), Value::Object(meta));
+        }
+        Value::Object(members)
+    }
+
     /// Adds the relationship data of `other`, the same resource reached at another position,
     /// that this object doesn't hold yet.
     pub(crate) fn merge(&mut self, other: Self) {
@@ -60,7 +89,20 @@ impl ResourceObject {
 
 /// A resource identifier object, `{"type": .., "id": ..}`.
 pub fn identifier(kind: &str, id: &str) -> Value {
-    json!({ "type": kind, "id": id })
+    Value::Object(object([
+        ("type", Value::String(kind.to_owned())),
+        ("id", Value::String(id.to_owned())),
+    ]))
+}
+
+/// An object with `members`, allocated for them alone: a document holds one or more of these
+/// small objects per resource, and one that grows as `json!` fills it reserves room for four.
+pub(crate) fn object<const N: usize>(members: [(&str, Value); N]) -> Map<String, Value> {
+    let mut object = Map::with_capacity(N);
+    for (name, value) in members {
+        object.insert(name.to_owned(), value);
+    }
+    object
 }
 
 /// The resources of a compound document's `included` member: each resource once, in the order
@@ -68,20 +110,36 @@ pub fn identifier(kind: &str, id: &str) -> Value {
 #[derive(Debug, Default)]
 pub struct Included {
     resources: Vec<ResourceObject>,
-    positions: HashMap<(String, String), usize>,
+    /// The position in `resources` of each one, by type and then id.
+    positions: HashMap<String, HashMap<String, usize>>,
 }
 
 impl Included {
     /// Adds a resource, or merges its relationship data into the copy already included.
     pub fn add(&mut self, resource: ResourceObject) {
-        let key = (resource.kind.clone(), resource.id.clone());
-        match self.positions.get(&key) {
-            Some(&position) => self.resources[position].merge(resource),
+        if let Some(position) = self.position(&resource) {
+            self.resources[position].merge(resource);
+            return;
+        }
+        let position = self.resources.len();
+        match self.positions.get_mut(&resource.kind) {
+            Some(positions) => {
+                positions.insert(resource.id.clone(), position);
+            }
             None => {
-                self.positions.insert(key, self.resources.len());
-                self.resources.push(resource);
+                let positions = HashMap::from([(resource.id.clone(), position)]);
+                self.positions.insert(resource.kind.clone(), positions);
             }
         }
+        self.resources.push(resource);
+    }
+
+    /// Where the included copy of `resource` is, if it has one.
+    fn position(&self, resource: &ResourceObject) -> Option<usize> {
+        self.positions
+            .get(&resource.kind)?
+            .get(&resource.id)
+            .copied()
     }
 
     /// Whether no resource is included.
@@ -93,15 +151,19 @@ impl Included {
     /// relationship data they gathered into the primary copies, as the specification forbids
     /// a resource from appearing twice in one document.
     pub(crate) fn finish(self, primary: &mut [ResourceObject]) -> Vec<ResourceObject> {
-        let mut index: HashMap<(String, String), usize> = primary
+        // The position in `primary` of each included resource that is there too.
+        let repeated: HashMap<usize, usize> = primary
             .iter()
             .enumerate()
-            .map(|(position, resource)| ((resource.kind.clone(), resource.id.clone()), position))
+            .filter_map(|(position, resource)| Some((self.position(resource)?, position)))
             .collect();
-        let mut included = Vec::with_capacity(self.resources.len());
-        for resource in self.resources {
-            match index.get_mut(&(resource.kind.clone(), resource.id.clone())) {
-                Some(position) => primary[*position].merge(resource),
+        if repeated.is_empty() {
+            return self.resources;
+        }
+        let mut included = Vec::with_capacity(self.resources.len() - repeated.len());
+        for (position, resource) in self.resources.into_iter().enumerate() {
+            match repeated.get(&position) {
+                Some(&position) => primary[position].merge(resource),
                 None => included.push(resource),
             }
         }
@@ -227,5 +289,46 @@ impl IntoResponse for JsonApiResponse {
             headers.insert(header::LOCATION, value);
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            _ => unreachable!("the tests pass objects"),
+        }
+    }
+
+    #[test]
+    fn into_value_writes_what_serialize_does() {
+        let bare = ResourceObject {
+            kind: "posts".to_owned(),
+            id: "1".to_owned(),
+            attributes: Map::new(),
+            relationships: Map::new(),
+            links: None,
+            meta: None,
+        };
+        let full = ResourceObject {
+            attributes: map(json!({ "zeta": 1.5, "alpha": null })),
+            relationships: map(json!({ "author": { "data": null } })),
+            links: Some(map(json!({ "self": "/posts/1" }))),
+            meta: Some(map(json!({ "state": "live" }))),
+            ..bare.clone()
+        };
+        // An empty map that is present is written, unlike empty attributes.
+        let empty = ResourceObject {
+            links: Some(Map::new()),
+            meta: Some(Map::new()),
+            ..bare.clone()
+        };
+        for resource in [bare, full, empty] {
+            let serialized = serde_json::to_string(&resource).unwrap();
+            assert_eq!(resource.into_value().to_string(), serialized);
+        }
     }
 }

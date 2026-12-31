@@ -1,6 +1,6 @@
 //! Schemas: how a model is exposed as a JSON:API resource type.
 
-use crate::document::ResourceObject;
+use crate::document::{ResourceObject, object};
 use crate::error::JsonApiError;
 use crate::filter::Filter;
 use crate::pagination::Pagination;
@@ -184,6 +184,29 @@ pub struct Schema<M> {
     pub(crate) pagination: Option<Pagination>,
     pub(crate) max_depth: usize,
     rename_all: Option<RenameAll>,
+    layouts: [OnceLock<Layout>; LAYOUTS],
+}
+
+/// How many key sets a schema remembers the [`Layout`] of. A model has one, and one more for each
+/// combination of its `skip_serializing_if` fields that its rows leave out; past this many, the
+/// mapping of the others is worked out for each row.
+const LAYOUTS: usize = 8;
+
+/// The attributes that the columns of a model serialized with one set of keys become. The rename
+/// rule and the errors of an ambiguous or unknown key depend on that set alone, so a model with
+/// the same keys has the same layout.
+struct Layout {
+    /// The serialized keys, in order.
+    keys: Vec<String>,
+    /// The serialized key and the attribute name of each column that isn't hidden, in column
+    /// order.
+    attributes: Vec<(String, String)>,
+}
+
+impl Layout {
+    fn matches(&self, serialized: &Map<String, Value>) -> bool {
+        self.keys.len() == serialized.len() && self.keys.iter().eq(serialized.keys())
+    }
 }
 
 impl<M> fmt::Debug for Schema<M> {
@@ -222,6 +245,7 @@ impl<M: Resource> Schema<M> {
             pagination: None,
             max_depth: 1,
             rename_all: None,
+            layouts: Default::default(),
         }
     }
 
@@ -439,33 +463,87 @@ impl<M: Resource> Schema<M> {
         model: &M,
         context: &Context<'_>,
     ) -> Result<Map<String, Value>, laravel::Error> {
-        let mut serialized = serialized_columns(model)?;
+        let serialized = serialized_columns(model)?;
+        // Layouts fill the slots in order, so the first empty one ends the search.
+        for slot in &self.layouts {
+            match slot.get() {
+                Some(layout) if layout.matches(&serialized) => {
+                    return Ok(self.laid_out(layout, serialized, model, context));
+                }
+                Some(_) => {}
+                None => {
+                    let layout = self.layout(&serialized)?;
+                    let layout = slot.get_or_init(|| layout);
+                    // Another thread may have filled the slot with other keys.
+                    if layout.matches(&serialized) {
+                        return Ok(self.laid_out(layout, serialized, model, context));
+                    }
+                }
+            }
+        }
+        let layout = self.layout(&serialized)?;
+        Ok(self.laid_out(&layout, serialized, model, context))
+    }
+
+    /// The attributes of `model`, whose columns are `serialized`, which `layout` matches.
+    fn laid_out(
+        &self,
+        layout: &Layout,
+        mut serialized: Map<String, Value>,
+        model: &M,
+        context: &Context<'_>,
+    ) -> Map<String, Value> {
+        let fields = layout.attributes.len() + self.computed.len();
+        let mut attributes = Map::with_capacity(match context.fields.get(M::TYPE) {
+            Some(wanted) => fields.min(wanted.len()),
+            None => fields,
+        });
+        for (key, name) in &layout.attributes {
+            if context.wants(M::TYPE, name)
+                && let Some((key, value)) = serialized.remove_entry(key)
+            {
+                // Most names are their key: keep its allocation.
+                let name = if key == *name { key } else { name.clone() };
+                attributes.insert(name, value);
+            }
+        }
+        for (name, value) in &self.computed {
+            if context.wants(M::TYPE, name) {
+                attributes.insert(name.clone(), value(model));
+            }
+        }
+        attributes
+    }
+
+    /// The layout of a model that serializes as `serialized`, or the error that its keys can't be
+    /// told apart or belong to no column.
+    fn layout(&self, serialized: &Map<String, Value>) -> Result<Layout, laravel::Error> {
         // A declared rule maps the columns on its own; without one it is inferred, and only
         // an unambiguous mapping is used.
         let rule = match self.rename_all {
             Some(rule) => {
-                unique_claimants::<M>(&rule.claims::<M>(&serialized))?;
+                unique_claimants::<M>(&rule.claims::<M>(serialized))?;
                 rule
             }
-            None => RenameAll::of::<M>(&serialized)?,
+            None => RenameAll::of::<M>(serialized)?,
         };
         let key = M::META.key.name();
-        let mut attributes = Map::new();
+        let mut left: Map<String, Value> = serialized
+            .keys()
+            .map(|key| (key.clone(), Value::Null))
+            .collect();
+        let mut attributes = Vec::with_capacity(serialized.len());
         for field in M::META.columns {
             // A column whose key serialization left out is `#[serde(skip)]`: not an attribute.
-            let Some(value) = serialized.remove(&rule.apply(field.field)) else {
+            let Some((serialized, _)) = left.remove_entry(&rule.apply(field.field)) else {
                 continue;
             };
             let name = self.naming.apply(field.field);
-            if field.name == key
-                || self.is_hidden(field.field, &name)
-                || !context.wants(M::TYPE, &name)
-            {
-                continue;
+            if field.name != key && !self.is_hidden(field.field, &name) {
+                attributes.push((serialized, name));
             }
-            attributes.insert(name, value);
         }
-        if let Some(left) = serialized.keys().next() {
+        if let Some(left) = left.keys().next() {
             return Err(laravel::Error::msg(format!(
                 "{} serializes the key `{left}`, which belongs to no column: check that \
                  `Schema::serde_rename_all` matches the model's `#[serde(rename_all)]`; a \
@@ -474,12 +552,10 @@ impl<M: Resource> Schema<M> {
                 M::META.name
             )));
         }
-        for (name, value) in &self.computed {
-            if context.wants(M::TYPE, name) {
-                attributes.insert(name.clone(), value(model));
-            }
-        }
-        Ok(attributes)
+        Ok(Layout {
+            keys: serialized.keys().cloned().collect(),
+            attributes,
+        })
     }
 
     /// The resource object of `model`, with the linkage of the relationships it has loaded.
@@ -493,25 +569,31 @@ impl<M: Resource> Schema<M> {
             .base_url
             .as_ref()
             .map(|base| format!("{base}/{}/{id}", M::TYPE));
-        let mut relationships = Map::new();
-        for relationship in &self.relationships {
-            if !context.wants(M::TYPE, &relationship.name) {
-                continue;
-            }
-            let mut member = Map::new();
-            if let Some(url) = &self_url {
-                member.insert(
-                    "links".to_owned(),
-                    serde_json::json!({
-                        "self": format!("{url}/relationships/{}", relationship.name),
-                        "related": format!("{url}/{}", relationship.name),
-                    }),
-                );
-            }
-            if let Some(data) = relationship
+        let wanted = self
+            .relationships
+            .iter()
+            .filter(|relationship| context.wants(M::TYPE, &relationship.name));
+        let mut relationships = Map::with_capacity(wanted.clone().count());
+        for relationship in wanted {
+            let links = self_url.as_ref().map(|url| {
+                let name = relationship.name.as_str();
+                Value::Object(object([
+                    (
+                        "self",
+                        Value::String([url, "/relationships/", name].concat()),
+                    ),
+                    ("related", Value::String([url, "/", name].concat())),
+                ]))
+            });
+            let data = relationship
                 .inner
-                .linkage(model, &relationship.name, context)
-            {
+                .linkage(model, &relationship.name, context);
+            let mut member =
+                Map::with_capacity(usize::from(links.is_some()) + usize::from(data.is_some()));
+            if let Some(links) = links {
+                member.insert("links".to_owned(), links);
+            }
+            if let Some(data) = data {
                 member.insert("data".to_owned(), data);
             }
             if !member.is_empty() {
@@ -523,11 +605,7 @@ impl<M: Resource> Schema<M> {
             id,
             attributes: self.attributes(model, context)?,
             relationships,
-            links: self_url.map(|url| {
-                let mut links = Map::new();
-                links.insert("self".to_owned(), Value::String(url));
-                links
-            }),
+            links: self_url.map(|url| object([("self", Value::String(url))])),
             meta: self
                 .meta
                 .as_ref()
@@ -650,10 +728,10 @@ struct Visibility {
     /// The related resources the scope hides, by type and identity (connection and id). A scope
     /// depends on the request and the type alone, so a resource hidden through one relationship
     /// is hidden through every other.
-    hidden: HashSet<(&'static str, Identity)>,
-    /// The models, by type, identity and relationship name, left without a to-one relation
+    hidden: HashMap<&'static str, HashSet<Identity>>,
+    /// The models, by type, relationship name and identity, left without a to-one relation
     /// whose resource the scope hid as it loaded: their linkage reads `null`.
-    withheld: HashSet<(&'static str, Identity, String)>,
+    withheld: HashMap<&'static str, HashMap<String, HashSet<Identity>>>,
 }
 
 /// A model's connection (`None`: the default one) and id.
@@ -670,12 +748,17 @@ impl<'r> Context<'r> {
     pub(crate) fn hide(&self, kind: &'static str, identities: impl IntoIterator<Item = Identity>) {
         self.visibility()
             .hidden
-            .extend(identities.into_iter().map(|identity| (kind, identity)));
+            .entry(kind)
+            .or_default()
+            .extend(identities);
     }
 
     /// Whether the request's scope hides the resource of `kind` with `identity`.
     pub(crate) fn is_hidden(&self, kind: &'static str, identity: &Identity) -> bool {
-        self.visibility().hidden.contains(&(kind, identity.clone()))
+        self.visibility()
+            .hidden
+            .get(kind)
+            .is_some_and(|hidden| hidden.contains(identity))
     }
 
     /// Record that the model of `kind` with `identity` was left without its to-one relation
@@ -683,14 +766,20 @@ impl<'r> Context<'r> {
     pub(crate) fn withhold(&self, kind: &'static str, identity: Identity, name: &str) {
         self.visibility()
             .withheld
-            .insert((kind, identity, name.to_owned()));
+            .entry(kind)
+            .or_default()
+            .entry(name.to_owned())
+            .or_default()
+            .insert(identity);
     }
 
     /// Whether the model of `kind` with `identity` was left without its to-one relation `name`.
     pub(crate) fn is_withheld(&self, kind: &'static str, identity: &Identity, name: &str) -> bool {
         self.visibility()
             .withheld
-            .contains(&(kind, identity.clone(), name.to_owned()))
+            .get(kind)
+            .and_then(|names| names.get(name))
+            .is_some_and(|withheld| withheld.contains(identity))
     }
 
     pub(crate) fn wants(&self, kind: &str, field: &str) -> bool {

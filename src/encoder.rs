@@ -1,6 +1,6 @@
 //! Compound documents: primary data, the include paths below it, and `included`.
 
-use crate::document::Included;
+use crate::document::{Included, ResourceObject};
 use crate::query::IncludeTree;
 use crate::relationship::{UnloadOne, identity};
 use crate::schema::{Context, Resource, key_of, schema};
@@ -144,6 +144,8 @@ pub(crate) async fn compound<M: Resource>(
         .iter()
         .map(|model| seen.insert(key_of(model).to_string()))
         .collect();
+    // The rest of the response needs `first` alone.
+    drop(seen);
     let known: Vec<(&String, Vec<u64>)> = known
         .iter()
         .map(|(name, counts)| {
@@ -187,16 +189,13 @@ pub(crate) async fn compound<M: Resource>(
     let mut included = Included::default();
     include(&models, tree, request, context, &mut included).await?;
     let included = included.finish(&mut primary);
-    let encode =
-        |resource| serde_json::to_value(resource).map_err(|error| laravel::Error::new(500, error));
-    Ok((
-        primary
-            .into_iter()
-            .map(encode)
-            .collect::<laravel::Result<_>>()?,
-        included
-            .into_iter()
-            .map(encode)
-            .collect::<laravel::Result<_>>()?,
-    ))
+    Ok((encode(primary), encode(included)))
+}
+
+fn encode(resources: Vec<ResourceObject>) -> Vec<Value> {
+    // Not `collect`, which would reuse the allocation of the larger resource objects and hold it
+    // until the response is sent.
+    let mut values = Vec::with_capacity(resources.len());
+    values.extend(resources.into_iter().map(ResourceObject::into_value));
+    values
 }
