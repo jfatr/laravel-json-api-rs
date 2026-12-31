@@ -1,6 +1,6 @@
 //! Compound documents: primary data, the include paths below it, and `included`.
 
-use crate::document::Included;
+use crate::document::{Included, ResourceObject};
 use crate::query::IncludeTree;
 use crate::relationship::{UnloadOne, identity};
 use crate::schema::{Context, Resource, key_of, schema};
@@ -187,16 +187,11 @@ pub(crate) async fn compound<M: Resource>(
     let mut included = Included::default();
     include(&models, tree, request, context, &mut included).await?;
     let included = included.finish(&mut primary);
-    let encode =
-        |resource| serde_json::to_value(resource).map_err(|error| laravel::Error::new(500, error));
-    Ok((
-        primary
+    let encode = |resources: Vec<ResourceObject>| {
+        resources
             .into_iter()
-            .map(encode)
-            .collect::<laravel::Result<_>>()?,
-        included
-            .into_iter()
-            .map(encode)
-            .collect::<laravel::Result<_>>()?,
-    ))
+            .map(ResourceObject::into_value)
+            .collect()
+    };
+    Ok((encode(primary), encode(included)))
 }
