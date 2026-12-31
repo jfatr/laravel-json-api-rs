@@ -187,11 +187,13 @@ pub(crate) async fn compound<M: Resource>(
     let mut included = Included::default();
     include(&models, tree, request, context, &mut included).await?;
     let included = included.finish(&mut primary);
-    let encode = |resources: Vec<ResourceObject>| {
-        resources
-            .into_iter()
-            .map(ResourceObject::into_value)
-            .collect()
-    };
     Ok((encode(primary), encode(included)))
+}
+
+fn encode(resources: Vec<ResourceObject>) -> Vec<Value> {
+    // Not `collect`, which would reuse the allocation of the larger resource objects and hold it
+    // until the response is sent.
+    let mut values = Vec::with_capacity(resources.len());
+    values.extend(resources.into_iter().map(ResourceObject::into_value));
+    values
 }
