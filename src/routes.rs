@@ -1716,7 +1716,7 @@ async fn check_linkage<M: Resource>(
 /// since attributes and relationships share one namespace.
 fn flatten_input<M: Resource>(request: &mut Request) {
     request.transform_input(|input| {
-        let Some(Value::Object(data)) = input.remove("data") else {
+        let Some(Value::Object(mut data)) = input.remove("data") else {
             return;
         };
         input.clear();
@@ -1729,17 +1729,17 @@ fn flatten_input<M: Resource>(request: &mut Request) {
                 relationship.inner.input_fields(&field)
             })
             .collect();
-        if let Some(Value::Object(attributes)) = data.get("attributes") {
+        if let Some(Value::Object(attributes)) = data.remove("attributes") {
             for (name, value) in attributes {
-                let field = schema.naming.input(name);
+                let field = schema.naming.input(&name);
                 if name == "id"
                     || name == "type"
-                    || schema.relationship_named(name).is_some()
+                    || schema.relationship_named(&name).is_some()
                     || relationship_inputs.contains(&field)
                 {
                     continue;
                 }
-                input.insert(field, value.clone());
+                input.insert(field, value);
             }
         }
         if let Some(Value::Object(relationships)) = data.get("relationships") {
