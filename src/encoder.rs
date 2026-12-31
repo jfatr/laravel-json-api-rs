@@ -144,6 +144,8 @@ pub(crate) async fn compound<M: Resource>(
         .iter()
         .map(|model| seen.insert(key_of(model).to_string()))
         .collect();
+    // The rest of the response needs `first` alone.
+    drop(seen);
     let known: Vec<(&String, Vec<u64>)> = known
         .iter()
         .map(|(name, counts)| {
